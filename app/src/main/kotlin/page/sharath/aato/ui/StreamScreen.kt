@@ -2457,6 +2457,8 @@ private fun formatDoneTelemetry(meta: String): String {
         } else {
             "$tokens tok"
         }
+    } else if (parts.getOrNull(4) == "local") {
+        out += "local · $0"
     }
     return out.joinToString(" · ")
 }

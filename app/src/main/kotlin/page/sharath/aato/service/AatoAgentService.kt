@@ -13,12 +13,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import page.sharath.aato.AatoApp
 import page.sharath.aato.R
 import page.sharath.aato.core.AgentSession
+import page.sharath.aato.core.LocalShortcutRouter
 import page.sharath.aato.core.ProviderClient
 import page.sharath.aato.data.StreamStore
 import page.sharath.aato.driver.AndroidShellSandbox
@@ -286,6 +288,7 @@ class AatoAgentService : Service() {
     private lateinit var notifManager: NotificationManager
     private lateinit var driver: AndroidSurfaceDriver
     private lateinit var sandbox: AndroidShellSandbox
+    private val localRouter = LocalShortcutRouter()
 
     @Volatile
     private var activeSession: AgentSession? = null
@@ -470,7 +473,12 @@ class AatoAgentService : Service() {
         val app = AatoApp.instance
         activeRunCount.incrementAndGet()
 
-        if (app.prefs.getApiKey().isBlank()) {
+        val chatBefore = app.chats.getChat(chatId)
+        val wasPausedAsk = chatBefore?.pendingAsk == true
+        val savedTargetPkg = chatBefore?.lastTargetPackage.orEmpty()
+        val canTryLocal = imgB64 == null && !wasPausedAsk && localRouter.route(prompt, app.macros) != null
+
+        if (app.prefs.getApiKey().isBlank() && !canTryLocal) {
             app.chats.append(
                 chatId,
                 StreamStore.Entry(
@@ -487,10 +495,6 @@ class AatoAgentService : Service() {
             driver.cancelled = true
             activeSession?.stop()
         }
-
-        val chatBefore = app.chats.getChat(chatId)
-        val wasPausedAsk = chatBefore?.pendingAsk == true
-        val savedTargetPkg = chatBefore?.lastTargetPackage.orEmpty()
 
         app.chats.resolveAllAsks(chatId)
         if (!alreadyAppended) {
@@ -522,6 +526,65 @@ class AatoAgentService : Service() {
                 activeSession = session
                 driver.cancelled = false
                 if (approveNext) driver.approvedForNextAction = true
+
+                var effectivePrompt = prompt
+                if (canTryLocal) {
+                    AatoAccessibilityService.instance?.setAutomationProfileActive(true)
+                    val localRes = runCatching {
+                        localRouter.tryExecute(prompt, driver, sandbox, app.macros)
+                    }.getOrElse { t ->
+                        LocalShortcutRouter.ExecutionResult(
+                            matched = true,
+                            handled = false,
+                            fallbackReason = t.message ?: t.javaClass.simpleName,
+                        )
+                    }
+                    Log.i(
+                        "AatoLocalShortcut",
+                        "route=${localRes.routeLabel} handled=${localRes.handled} ms=${localRes.durationMs} cmds=${localRes.commandsRun.size} fallback=${localRes.fallbackReason ?: "none"}",
+                    )
+                    if (localRes.handled) {
+                        session.recordLocalTurn(prompt, localRes.title, localRes.body)
+                        val telemetryMeta = "${localRes.commandsRun.size}|${localRes.durationMs}|0|0.0000|local"
+                        app.chats.append(
+                            chatId,
+                            StreamStore.Entry(
+                                kind = StreamStore.Kind.DONE,
+                                title = localRes.title.ifBlank { "Done" },
+                                body = localRes.body,
+                                meta = telemetryMeta,
+                            ),
+                        )
+                        if (alreadyAppended) {
+                            cancelChatNotification(this@AatoAgentService, chatId)
+                        }
+                        val onDemandActive = app.prefs.onDemandControlEnabled &&
+                            AatoControlManager.hasSecureSettingsPermission(this)
+                        if (!onDemandActive) {
+                            AatoAccessibilityService.instance?.overlay?.onRunDone(
+                                chatId,
+                                localRes.title.ifBlank { "Done" },
+                                localRes.body,
+                            )
+                        }
+                        return@execute
+                    }
+                    if (app.prefs.getApiKey().isBlank()) {
+                        app.chats.append(
+                            chatId,
+                            StreamStore.Entry(
+                                kind = StreamStore.Kind.ERROR,
+                                title = "API key needed",
+                                body = localRes.fallbackReason?.let { "$it. Open Settings and add your API key for cloud AI fallback." }
+                                    ?: "Open Settings and add your API key.",
+                            ),
+                        )
+                        return@execute
+                    }
+                    if (localRes.commandsRun.isNotEmpty() && !localRes.fallbackReason.isNullOrBlank()) {
+                        effectivePrompt = "$prompt\n\n[Local shortcut partial progress before fallback: ran ${localRes.commandsRun.joinToString(" && ")}; reason: ${localRes.fallbackReason}]"
+                    }
+                }
 
                 val turnStartMs = System.currentTimeMillis()
                 val modelShort = app.prefs.getModel().substringAfterLast('/')
@@ -573,7 +636,7 @@ class AatoAgentService : Service() {
                 }
 
                 val res = session.runTurn(
-                    userPrompt = prompt,
+                    userPrompt = effectivePrompt,
                     attachedImageBase64 = imgB64,
                     attachedImageMime = imgMime,
                     ownPackageName = packageName,
@@ -750,19 +813,6 @@ class AatoAgentService : Service() {
                     },
                 )
 
-                // Only clear live state if no newer run has taken over
-                if (activeRunCount.get() <= 1) {
-                    app.updateLiveState {
-                        it.copy(
-                            running = false,
-                            runningChatId = null,
-                            status = "",
-                            streamingText = "",
-                            thinkingText = "",
-                        )
-                    }
-                }
-
                 // Hand outcome cleanly to the Messenger-style Floating Bubble overlay
                 val onDemandActive = app.prefs.onDemandControlEnabled &&
                     AatoControlManager.hasSecureSettingsPermission(this)
@@ -786,6 +836,17 @@ class AatoAgentService : Service() {
                     else -> overlay?.onRunStopped()
                 }
             } finally {
+                if (activeRunCount.get() <= 1) {
+                    app.updateLiveState {
+                        it.copy(
+                            running = false,
+                            runningChatId = null,
+                            status = "",
+                            streamingText = "",
+                            thinkingText = "",
+                        )
+                    }
+                }
                 activeWakeLock.compareAndSet(wakeLock, null)
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                 AatoControlManager.releaseAfterRunIfIdle(this)
