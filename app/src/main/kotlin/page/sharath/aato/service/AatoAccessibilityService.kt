@@ -42,6 +42,7 @@ import page.sharath.aato.core.PolicyGuard
 import page.sharath.aato.core.ScreenTreePruner
 import page.sharath.aato.core.StructuralUiSettle
 import page.sharath.aato.core.SurfaceDriver
+import page.sharath.aato.core.TextInputHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -55,7 +56,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Tier 1 on-device Android OS observation & control service.
  *
  * Hardened against real-world banking, super-app, Flutter, React Native, and WebView failure modes:
- * - Suspends overlay windows around every snap/screenshot/tap/swipe (zero `FLAG_WINDOW_IS_OBSCURED` rejections)
+ * - Suspends overlay windows around every screenshot/tap/swipe (zero `FLAG_WINDOW_IS_OBSCURED` rejections)
  * - Uses `WindowManager.maximumWindowMetrics.bounds` for exact full-screen dimensions
  * - Unified `0..1000` normalized coordinate mapping for vision taps/swipes
  * - Container-aware smart scrolling (finds actual scrollable feed/carousel/WebView, avoids sticky footers)
@@ -86,6 +87,8 @@ class AatoAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var lastScreenshotAtMs: Long = 0L
+
+    private val pendingClipboardCleanup = AtomicReference<Runnable?>(null)
 
     @Volatile
     var automationProfileActive: Boolean = false
@@ -267,6 +270,7 @@ class AatoAccessibilityService : AccessibilityService() {
             lockReceiverRegistered = false
         }
         if (::overlay.isInitialized) runCatching { overlay.destroy() }
+        pendingClipboardCleanup.getAndSet(null)?.let { ui.removeCallbacks(it) }
         clearCachedNodes()
         appLabelCache.clear()
         runCatching { executor.shutdownNow() }
@@ -320,9 +324,7 @@ class AatoAccessibilityService : AccessibilityService() {
     }
 
     fun captureSnapshot(policy: PolicyGuard, includeAll: Boolean = false): SurfaceDriver.Snapshot =
-        overlay.withOverlaySuspended(settleMs = 35L) {
-            captureSnapshotInternal(policy, includeAll)
-        }
+        captureSnapshotInternal(policy, includeAll)
 
     /**
      * Lightweight read-only scan across live accessibility windows WITHOUT suspending overlays.
@@ -665,9 +667,9 @@ class AatoAccessibilityService : AccessibilityService() {
         scratchDir: File,
         maxWidth: Int = 540,
         quality: Int = 75,
-    ): SurfaceDriver.ScreenshotData = overlay.withOverlaySuspended(settleMs = 55L) {
+    ): SurfaceDriver.ScreenshotData {
         if (AatoControlManager.isDeviceLocked(this)) {
-            return@withOverlaySuspended SurfaceDriver.ScreenshotData(
+            return SurfaceDriver.ScreenshotData(
                 mimeType = "image/jpeg",
                 base64 = "",
                 width = 0,
@@ -678,7 +680,7 @@ class AatoAccessibilityService : AccessibilityService() {
         }
         val state = getCurrentState()
         if (state.packageName == packageName) {
-            return@withOverlaySuspended SurfaceDriver.ScreenshotData(
+            return SurfaceDriver.ScreenshotData(
                 mimeType = "image/jpeg",
                 base64 = "",
                 width = 0,
@@ -688,7 +690,7 @@ class AatoAccessibilityService : AccessibilityService() {
             )
         }
         if (policy.isBlocked(state.packageName)) {
-            return@withOverlaySuspended SurfaceDriver.ScreenshotData(
+            return SurfaceDriver.ScreenshotData(
                 mimeType = "image/jpeg",
                 base64 = "",
                 width = 0,
@@ -698,32 +700,45 @@ class AatoAccessibilityService : AccessibilityService() {
             )
         }
 
-        // Refresh refs before taking screenshot so Set-of-Mark annotations match live `@eN` tags
+        // Refresh refs BEFORE hiding overlays (captureSnapshotInternal already skips TYPE_ACCESSIBILITY_OVERLAY)
         val snapForSom = runCatching { captureSnapshotInternal(policy, includeAll = false) }.getOrNull()
 
-        // Enforce Android's minimum screenshot interval (650ms) to prevent ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+        // Android 12+ (API 31+) allows takeScreenshot() every 333ms; enforce 360ms outside overlay suspension.
         val gap = System.currentTimeMillis() - lastScreenshotAtMs
-        if (gap in 0 until 650L) {
-            runCatching { Thread.sleep(650L - gap) }
+        if (gap in 0 until 360L) {
+            runCatching { Thread.sleep(360L - gap) }
         }
 
-        var attempt = takeScreenshotOnce(state, snapForSom, scratchDir, maxWidth, quality)
-        if (attempt.second == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-            runCatching { Thread.sleep(600L) }
-            attempt = takeScreenshotOnce(state, snapForSom, scratchDir, maxWidth, quality)
+        var rawAttempt = overlay.withOverlaySuspended(settleMs = 45L) {
+            captureRawBitmapOnce()
         }
-        attempt.first
+        if (rawAttempt.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+            runCatching { Thread.sleep(400L) }
+            rawAttempt = overlay.withOverlaySuspended(settleMs = 45L) {
+                captureRawBitmapOnce()
+            }
+        }
+        val sw = rawAttempt.bitmap ?: return rawAttempt.errorResult ?: SurfaceDriver.ScreenshotData(
+            mimeType = "image/jpeg",
+            base64 = "",
+            width = 0,
+            height = 0,
+            isFlagSecureBlack = false,
+            error = "Screenshot failed: missing bitmap",
+        )
+        return processCapturedBitmap(sw, state, snapForSom, scratchDir, maxWidth, quality)
     }
 
-    private fun takeScreenshotOnce(
-        state: SurfaceDriver.SurfaceState,
-        snapForSom: SurfaceDriver.Snapshot?,
-        scratchDir: File,
-        maxWidth: Int,
-        quality: Int,
-    ): Pair<SurfaceDriver.ScreenshotData, Int> {
+    private data class RawCaptureAttempt(
+        val bitmap: Bitmap?,
+        val errorResult: SurfaceDriver.ScreenshotData?,
+        val errorCode: Int,
+    )
+
+    private fun captureRawBitmapOnce(): RawCaptureAttempt {
         val latch = CountDownLatch(1)
-        val resultRef = AtomicReference<Pair<SurfaceDriver.ScreenshotData, Int>?>()
+        val resultRef = AtomicReference<RawCaptureAttempt?>()
+        val timedOut = AtomicBoolean(false)
 
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
@@ -735,94 +750,63 @@ class AatoAccessibilityService : AccessibilityService() {
                             val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
                             if (hw == null) {
                                 resultRef.set(
-                                    SurfaceDriver.ScreenshotData(
-                                        mimeType = "image/jpeg",
-                                        base64 = "",
-                                        width = 0,
-                                        height = 0,
-                                        isFlagSecureBlack = false,
-                                        error = "Empty hardware buffer",
-                                    ) to -1
+                                    RawCaptureAttempt(
+                                        bitmap = null,
+                                        errorResult = SurfaceDriver.ScreenshotData(
+                                            mimeType = "image/jpeg",
+                                            base64 = "",
+                                            width = 0,
+                                            height = 0,
+                                            isFlagSecureBlack = false,
+                                            error = "Empty hardware buffer",
+                                        ),
+                                        errorCode = -1,
+                                    )
                                 )
                                 return
                             }
-                            val sw = hw.copy(Bitmap.Config.ARGB_8888, false)
-                            hw.recycle()
-
-                            val nonBlackRatio = sampleCenterNonBlackRatio(sw)
-                            if (nonBlackRatio < 0.03) {
-                                sw.recycle()
+                            val sw = try {
+                                hw.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                if (!hw.isRecycled) hw.recycle()
+                            }
+                            if (sw == null) {
                                 resultRef.set(
-                                    SurfaceDriver.ScreenshotData(
-                                        mimeType = "image/jpeg",
-                                        base64 = "",
-                                        width = 0,
-                                        height = 0,
-                                        isFlagSecureBlack = true,
-                                        notice = "App window (${state.packageName}) is protected by FLAG_SECURE (black screenshot). Use `phone snap`, `data` connectors, or call `ask`.",
-                                    ) to 0
+                                    RawCaptureAttempt(
+                                        bitmap = null,
+                                        errorResult = SurfaceDriver.ScreenshotData(
+                                            mimeType = "image/jpeg",
+                                            base64 = "",
+                                            width = 0,
+                                            height = 0,
+                                            isFlagSecureBlack = false,
+                                            error = "Failed to copy hardware screenshot bitmap",
+                                        ),
+                                        errorCode = -1,
+                                    )
                                 )
                                 return
                             }
-
-                            val origW = sw.width.coerceAtLeast(1)
-                            val origH = sw.height.coerceAtLeast(1)
-                            val scaled = if (sw.width > maxWidth) {
-                                val nh = Math.round(sw.height * (maxWidth.toFloat() / sw.width.toFloat()))
-                                val s = Bitmap.createScaledBitmap(sw, maxWidth, nh, true)
+                            if (timedOut.get()) {
                                 sw.recycle()
-                                s
-                            } else {
-                                sw
+                                return
                             }
-
-                            // Save clean raw screenshot to scratch (and prune oldest beyond 12), then overlay Set-of-Mark `@eN` tags
-                            scratchDir.mkdirs()
-                            val shotFile = File(scratchDir, "shot-${System.currentTimeMillis()}.jpg")
-                            runCatching {
-                                ByteArrayOutputStream().use { rawOut ->
-                                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, rawOut)
-                                    shotFile.writeBytes(rawOut.toByteArray())
-                                }
-                                scratchDir.listFiles { f -> f.isFile && f.name.startsWith("shot-") && f.name.endsWith(".jpg") }
-                                    ?.sortedByDescending { it.lastModified() }
-                                    ?.drop(12)
-                                    ?.forEach { it.delete() }
-                            }
-
-                            val somBmp = scaled.copy(Bitmap.Config.ARGB_8888, true)
-                            scaled.recycle()
-                            if (snapForSom != null && snapForSom.elements.isNotEmpty()) {
-                                drawSetOfMark(somBmp, origW, origH, snapForSom.elements)
-                            }
-
-                            val baos = ByteArrayOutputStream()
-                            somBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-                            val bytes = baos.toByteArray()
-                            val w = somBmp.width
-                            val h = somBmp.height
-                            somBmp.recycle()
-
-                            resultRef.set(
-                                SurfaceDriver.ScreenshotData(
-                                    mimeType = "image/jpeg",
-                                    base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                                    width = w,
-                                    height = h,
-                                    savedPath = "/memory/scratch/${shotFile.name}",
-                                ) to 0
-                            )
+                            resultRef.set(RawCaptureAttempt(bitmap = sw, errorResult = null, errorCode = 0))
                         }
                     } catch (t: Throwable) {
                         resultRef.set(
-                            SurfaceDriver.ScreenshotData(
-                                mimeType = "image/jpeg",
-                                base64 = "",
-                                width = 0,
-                                height = 0,
-                                isFlagSecureBlack = false,
-                                error = "Screenshot failed: ${t.message ?: t.javaClass.simpleName}",
-                            ) to -1
+                            RawCaptureAttempt(
+                                bitmap = null,
+                                errorResult = SurfaceDriver.ScreenshotData(
+                                    mimeType = "image/jpeg",
+                                    base64 = "",
+                                    width = 0,
+                                    height = 0,
+                                    isFlagSecureBlack = false,
+                                    error = "Screenshot failed: ${t.message ?: t.javaClass.simpleName}",
+                                ),
+                                errorCode = -1,
+                            )
                         )
                     } finally {
                         lastScreenshotAtMs = System.currentTimeMillis()
@@ -855,22 +839,120 @@ class AatoAccessibilityService : AccessibilityService() {
                             error = msg,
                         )
                     }
-                    resultRef.set(data to errorCode)
+                    resultRef.set(RawCaptureAttempt(bitmap = null, errorResult = data, errorCode = errorCode))
                     latch.countDown()
                 }
             },
         )
-        latch.await(5, TimeUnit.SECONDS)
-        return resultRef.get() ?: (
-            SurfaceDriver.ScreenshotData(
+        val completed = latch.await(5, TimeUnit.SECONDS)
+        if (!completed) {
+            timedOut.set(true)
+            resultRef.getAndSet(null)?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
+        return resultRef.get() ?: RawCaptureAttempt(
+            bitmap = null,
+            errorResult = SurfaceDriver.ScreenshotData(
                 mimeType = "image/jpeg",
                 base64 = "",
                 width = 0,
                 height = 0,
                 isFlagSecureBlack = false,
                 error = "Screenshot timed out",
-            ) to -2
+            ),
+            errorCode = -2,
         )
+    }
+
+    private fun processCapturedBitmap(
+        sw: Bitmap,
+        state: SurfaceDriver.SurfaceState,
+        snapForSom: SurfaceDriver.Snapshot?,
+        scratchDir: File,
+        maxWidth: Int,
+        quality: Int,
+    ): SurfaceDriver.ScreenshotData {
+        var mutableBmp: Bitmap? = null
+        try {
+            val nonBlackRatio = sampleCenterNonBlackRatio(sw)
+            if (nonBlackRatio < 0.03) {
+                return SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = true,
+                    notice = "App window (${state.packageName}) is protected by FLAG_SECURE (black screenshot). Use `phone snap`, `data` connectors, or call `ask`.",
+                )
+            }
+
+            val origW = sw.width.coerceAtLeast(1)
+            val origH = sw.height.coerceAtLeast(1)
+            val targetW = if (origW > maxWidth) maxWidth else origW
+            val targetH = if (origW > maxWidth) {
+                Math.round(origH * (maxWidth.toFloat() / origW.toFloat())).coerceAtLeast(1)
+            } else {
+                origH
+            }
+            // Scale directly into a single mutable ARGB_8888 bitmap (avoids extra scaled.copy allocation)
+            mutableBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            Canvas(mutableBmp).drawBitmap(
+                sw,
+                null,
+                Rect(0, 0, targetW, targetH),
+                Paint(Paint.FILTER_BITMAP_FLAG),
+            )
+            sw.recycle()
+
+            // Save clean raw screenshot to scratch so artifact thumbnails load immediately, then prune old files async
+            scratchDir.mkdirs()
+            val shotFile = File(scratchDir, "shot-${System.currentTimeMillis()}.jpg")
+            runCatching {
+                ByteArrayOutputStream().use { rawOut ->
+                    mutableBmp.compress(Bitmap.CompressFormat.JPEG, quality, rawOut)
+                    shotFile.writeBytes(rawOut.toByteArray())
+                }
+            }
+            runCatching {
+                executor.execute {
+                    runCatching {
+                        scratchDir.listFiles { f -> f.isFile && f.name.startsWith("shot-") && f.name.endsWith(".jpg") }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.drop(12)
+                            ?.forEach { it.delete() }
+                    }
+                }
+            }
+
+            if (snapForSom != null && snapForSom.elements.isNotEmpty()) {
+                drawSetOfMark(mutableBmp, origW, origH, snapForSom.elements)
+            }
+
+            val baos = ByteArrayOutputStream()
+            mutableBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            val bytes = baos.toByteArray()
+            val w = mutableBmp.width
+            val h = mutableBmp.height
+
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+                width = w,
+                height = h,
+                savedPath = "/memory/scratch/${shotFile.name}",
+            )
+        } catch (t: Throwable) {
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = false,
+                error = "Screenshot failed: ${t.message ?: t.javaClass.simpleName}",
+            )
+        } finally {
+            if (!sw.isRecycled) sw.recycle()
+            if (mutableBmp != null && !mutableBmp.isRecycled) mutableBmp.recycle()
+        }
     }
 
     /**
@@ -1279,116 +1361,178 @@ class AatoAccessibilityService : AccessibilityService() {
         return false
     }
 
-    fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean, policy: PolicyGuard): String =
-        overlay.withOverlaySuspended(settleMs = 35L) {
-            if (AatoControlManager.isDeviceLocked(this)) {
-                return@withOverlaySuspended "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
-            }
-            val st = getCurrentState()
-            if (policy.isBlocked(st.packageName)) return@withOverlaySuspended "BLOCKED: ${st.packageName} is restricted."
+    fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean, policy: PolicyGuard): String {
+        if (AatoControlManager.isDeviceLocked(this)) {
+            return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
+        }
+        val st = getCurrentState()
+        if (policy.isBlocked(st.packageName)) return "BLOCKED: ${st.packageName} is restricted."
 
-            val node: AccessibilityNodeInfo? = if (ref.equals("@focused", ignoreCase = true)) {
-                findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
+        val node: AccessibilityNodeInfo? = if (ref.equals("@focused", ignoreCase = true)) {
+            findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
+        } else {
+            val mapped = refNodes[ref]
+            if (mapped != null) {
+                val pkg = refPackages[ref].orEmpty()
+                if (policy.isBlocked(pkg)) return "BLOCKED: $pkg is restricted."
+                mapped.refresh()
+                if (mapped.isEditable) mapped else findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: mapped
             } else {
-                val mapped = refNodes[ref]
-                if (mapped != null) {
-                    val pkg = refPackages[ref].orEmpty()
-                    if (policy.isBlocked(pkg)) return@withOverlaySuspended "BLOCKED: $pkg is restricted."
-                    mapped.refresh()
-                    if (mapped.isEditable) mapped else findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: mapped
-                } else {
-                    findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
-                }
+                findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
             }
-            if (node == null) return@withOverlaySuspended "Error: no editable field for $ref (tap the input field or run `phone snap` first)"
+        }
+        if (node == null) return "Error: no editable field for $ref (tap the input field or run `phone snap` first)"
 
-            node.refresh()
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            if (clear) {
-                val emptyArgs = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                }
-                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs)
+        node.refresh()
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        var targetNode = node
+        var ok = tryVerifiedSetText(targetNode, text, clear)
+
+        if (!ok) {
+            val bounds = refBounds[ref] ?: Rect().also { node.getBoundsInScreen(it) }.let {
+                if (it.width() > 0 && it.height() > 0) SurfaceDriver.Bounds(it.left, it.top, it.right, it.bottom) else null
             }
-
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-            }
-            var targetNode = node
-            var ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-
-            if (!ok) {
-                val bounds = refBounds[ref] ?: Rect().also { node.getBoundsInScreen(it) }.let {
-                    if (it.width() > 0 && it.height() > 0) SurfaceDriver.Bounds(it.left, it.top, it.right, it.bottom) else null
-                }
-                if (bounds != null) {
+            if (bounds != null) {
+                overlay.withOverlaySuspended(settleMs = 35L) {
                     dispatchTapGesture(bounds.centerX.toFloat(), bounds.centerY.toFloat(), 65L)
                 }
-                // Poll FOCUS_INPUT every 50ms up to 350ms so WebViews / Compose / Flutter finish focusing
-                var focusedNode: AccessibilityNodeInfo? = null
-                for (poll in 0 until 7) {
-                    runCatching { Thread.sleep(50L) }
-                    val candidate = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    if (candidate != null) {
-                        focusedNode = candidate
-                        break
-                    }
-                }
-                if (focusedNode != null) {
-                    targetNode = focusedNode
-                    targetNode.refresh()
-                    if (clear) {
-                        val emptyArgs = Bundle().apply {
-                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                        }
-                        targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, emptyArgs)
-                    }
-                    ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            // Poll FOCUS_INPUT every 50ms up to 350ms so WebViews / Compose / Flutter finish focusing
+            var focusedNode: AccessibilityNodeInfo? = null
+            for (poll in 0 until 7) {
+                runCatching { Thread.sleep(50L) }
+                val candidate = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (candidate != null) {
+                    focusedNode = candidate
+                    break
                 }
             }
-
-            if (!ok) {
-                val pasted = AtomicBoolean(false)
-                val latch = CountDownLatch(1)
-                ui.post {
-                    if (clear) {
-                        targetNode.refresh()
-                        val existingLen = targetNode.text?.length ?: 0
-                        if (existingLen > 0) {
-                            val selArgs = Bundle().apply {
-                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
-                            }
-                            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
-                        }
-                    }
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val prior = cm.primaryClip
-                    val clip = ClipData.newPlainText("aato", text).apply {
-                        if (Build.VERSION.SDK_INT >= 33) {
-                            description.extras = PersistableBundle().apply {
-                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                            }
-                        }
-                    }
-                    cm.setPrimaryClip(clip)
-                    pasted.set(targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE))
-                    if (prior != null) {
-                        ui.postDelayed({ runCatching { cm.setPrimaryClip(prior) } }, 450L)
-                    } else {
-                        ui.postDelayed({ runCatching { cm.clearPrimaryClip() } }, 450L)
-                    }
-                    latch.countDown()
-                }
-                latch.await(2, TimeUnit.SECONDS)
-                ok = pasted.get()
+            if (focusedNode != null) {
+                targetNode = focusedNode
+                ok = tryVerifiedSetText(targetNode, text, clear)
             }
-
-            if (ok && submit) {
-                targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            }
-            if (ok) "Typed into $ref" else "Failed to type into $ref (try tapping it first)"
         }
+
+        if (!ok) {
+            targetNode.refresh()
+            val canPaste = targetNode.isEditable ||
+                targetNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE } ||
+                targetNode.className?.toString()?.contains("EditText") == true
+            if (canPaste) {
+                val existingLen = TextInputHelper.effectiveTextLength(
+                    text = targetNode.text?.toString(),
+                    hintText = targetNode.hintText?.toString(),
+                    isShowingHintText = targetNode.isShowingHintText,
+                )
+                if (existingLen > 0) {
+                    val selArgs = Bundle().apply {
+                        if (clear) {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                        } else {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, existingLen)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                        }
+                    }
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+
+                // Cancel any pending cleanup from a prior back-to-back paste before writing clipboard
+                pendingClipboardCleanup.getAndSet(null)?.let { ui.removeCallbacks(it) }
+
+                val priorRef = AtomicReference<ClipData?>(null)
+                val clipSetOk = AtomicBoolean(false)
+                val clipSetLatch = CountDownLatch(1)
+                ui.post {
+                    runCatching {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        priorRef.set(cm.primaryClip)
+                        val clip = ClipData.newPlainText("aato", text).apply {
+                            if (Build.VERSION.SDK_INT >= 33) {
+                                description.extras = PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                            }
+                        }
+                        cm.setPrimaryClip(clip)
+                        clipSetOk.set(true)
+                    }
+                    clipSetLatch.countDown()
+                }
+                val setReady = clipSetLatch.await(1, TimeUnit.SECONDS) && clipSetOk.get()
+
+                if (setReady) {
+                    ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+
+                    val prior = priorRef.get()
+                    val cleanup = object : Runnable {
+                        override fun run() {
+                            pendingClipboardCleanup.compareAndSet(this, null)
+                            runCatching {
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                if (prior != null) {
+                                    cm.setPrimaryClip(prior)
+                                } else {
+                                    // setPrimaryClip already replaced the clip with Aato's text; clear it so typed text does not linger.
+                                    cm.clearPrimaryClip()
+                                }
+                            }
+                        }
+                    }
+                    pendingClipboardCleanup.getAndSet(cleanup)?.let { ui.removeCallbacks(it) }
+                    ui.postDelayed(cleanup, 450L)
+                }
+            }
+        }
+
+        if (ok && submit) {
+            targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return if (ok) "Typed into $ref" else "Failed to type into $ref (try tapping it first)"
+    }
+
+    private fun tryVerifiedSetText(targetNode: AccessibilityNodeInfo, text: String, clear: Boolean): Boolean {
+        targetNode.refresh()
+        val beforeText = targetNode.text?.toString()
+        val beforeHint = targetNode.isShowingHintText
+        val hintText = targetNode.hintText?.toString()
+        val isPwd = targetNode.isPassword
+        val desired = TextInputHelper.resolveTextForSetText(
+            existingText = beforeText,
+            hintText = hintText,
+            isShowingHintText = beforeHint,
+            newText = text,
+            clear = clear,
+            isPassword = isPwd,
+        )
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, desired)
+        }
+        val accepted = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!accepted) return false
+        if (isPwd) return true
+
+        // Poll up to 75ms (0ms, 25ms, 50ms, 75ms) so async Compose / WebView / Flutter AX trees
+        // finish committing ACTION_SET_TEXT before declaring a silent no-op and falling back to paste.
+        for (attempt in 0 until 4) {
+            if (attempt > 0) runCatching { Thread.sleep(25L) }
+            targetNode.refresh()
+            if (TextInputHelper.didSetTextApply(
+                    beforeText = beforeText,
+                    beforeShowingHint = beforeHint,
+                    afterText = targetNode.text?.toString(),
+                    afterShowingHint = targetNode.isShowingHintText,
+                    requestedText = desired,
+                    clear = clear,
+                    isPassword = false,
+                    hintText = hintText,
+                )
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     private fun findFirstEditableInActiveWindow(): AccessibilityNodeInfo? {
         val root = rootInActiveWindow ?: return null

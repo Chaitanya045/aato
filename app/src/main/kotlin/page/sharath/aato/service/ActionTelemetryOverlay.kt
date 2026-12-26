@@ -16,6 +16,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -32,18 +33,26 @@ import kotlin.math.sin
 class ActionTelemetryOverlay(
     private val context: Context,
     private val wm: WindowManager,
+    private val isSuspended: () -> Boolean = { false },
 ) {
     private val ui = Handler(Looper.getMainLooper())
     private val dp = context.resources.displayMetrics.density
     private val expoOut = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
+    @Volatile
     private var overlayView: TelemetryCanvasView? = null
     private var activeAnim: ValueAnimator? = null
     private var animGen: Int = 0
+    private val cancelGen = AtomicInteger(0)
+
+    val isAttached: Boolean
+        get() = overlayView?.isAttachedToWindow == true
 
     fun showTap(x: Float, y: Float, longPress: Boolean = false) {
-        if (!isAnimationsEnabled()) return
+        if (!isAnimationsEnabled() || isSuspended()) return
+        val expectedGen = cancelGen.get()
         runOnMain {
+            if (cancelGen.get() != expectedGen || isSuspended()) return@runOnMain
             val view = ensureAttached() ?: return@runOnMain
             activeAnim?.cancel()
             val gen = ++animGen
@@ -69,12 +78,14 @@ class ActionTelemetryOverlay(
     }
 
     fun showSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
-        if (!isAnimationsEnabled()) return
+        if (!isAnimationsEnabled() || isSuspended()) return
         if (hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()) < 4.0 * dp) {
             showTap(x1, y1, longPress = false)
             return
         }
+        val expectedGen = cancelGen.get()
         runOnMain {
+            if (cancelGen.get() != expectedGen || isSuspended()) return@runOnMain
             val view = ensureAttached() ?: return@runOnMain
             activeAnim?.cancel()
             val gen = ++animGen
@@ -101,6 +112,7 @@ class ActionTelemetryOverlay(
 
     /** Synchronously removes the telemetry view if attached. Safe to call from any thread. */
     fun cancelImmediate() {
+        cancelGen.incrementAndGet()
         if (Looper.myLooper() == Looper.getMainLooper()) {
             cancelImmediateOnMain()
         } else {
