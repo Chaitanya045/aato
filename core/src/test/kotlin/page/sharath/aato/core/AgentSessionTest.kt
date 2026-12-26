@@ -203,7 +203,7 @@ class AgentSessionTest {
                             toolResp("c1", "write", JSONObject().put("path", "/memory/notes/bill.md").put("content", "# Bill\nTotal: $84.50\n"))
                         }
                         2 -> toolResp("c2", "read", JSONObject().put("path", "/memory/notes/bill.md"))
-                        in 3..10 -> toolResp("c$callNum", "sh", JSONObject().put("status", "Snap $callNum").put("command", "phone snap"))
+                        in 3..14 -> toolResp("c$callNum", "sh", JSONObject().put("status", "Snap $callNum").put("command", "phone snap"))
                         else -> toolResp(
                             "c_ask",
                             "ask",
@@ -736,6 +736,309 @@ class AgentSessionTest {
             assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
             assertEquals("Opened Spotify", res.done?.body)
             assertTrue("Second LLM call must include the spoken steering redirect", sawSteerInSecondCall)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun parallelToolCallWithScreenshotKeepsAllToolRepliesBeforeImageMessage() {
+        val dir = Files.createTempDirectory("aato-parallel-shot-test")
+        try {
+            val driver = FakeDriver()
+            val memory = MemoryStore(dir)
+            val sandbox = object : SandboxExecutor {
+                override fun exec(command: String) = SandboxExecutor.ExecResult(
+                    stdout = "Captured 540x1200\n",
+                    screenshot = SurfaceDriver.ScreenshotData("image/jpeg", "AAAA", 540, 1200),
+                )
+            }
+
+            var callNum = 0
+            var turn2Messages: JSONArray? = null
+            val llm = object : LlmBackend {
+                override fun chat(config: ProviderClient.RequestConfig, messages: JSONArray, tools: JSONArray): ProviderClient.ChatResponse {
+                    callNum++
+                    if (callNum == 1) {
+                        val tc1 = ProviderClient.ToolCall("c_shot", "sh", JSONObject().put("status", "Snap").put("command", "phone screenshot").toString())
+                        val tc2 = ProviderClient.ToolCall(
+                            "c_plan",
+                            "plan",
+                            JSONObject().put("items", JSONArray().put(JSONObject().put("id", "p1").put("title", "Check").put("status", "in_progress"))).toString(),
+                        )
+                        val raw = JSONObject()
+                            .put("role", "assistant")
+                            .put("content", JSONObject.NULL)
+                            .put(
+                                "tool_calls",
+                                JSONArray()
+                                    .put(JSONObject().put("id", "c_shot").put("type", "function").put("function", JSONObject().put("name", "sh").put("arguments", tc1.argumentsJson)))
+                                    .put(JSONObject().put("id", "c_plan").put("type", "function").put("function", JSONObject().put("name", "plan").put("arguments", tc2.argumentsJson)))
+                            )
+                        return ProviderClient.ChatResponse(null, listOf(tc1, tc2), raw, ProviderClient.Usage(100, 20, 120, 0.0001))
+                    }
+                    turn2Messages = JSONArray(messages.toString())
+                    return toolResp("c_done", "done", JSONObject().put("title", "Ok").put("body", "All good"))
+                }
+                override fun cancelActive() {}
+            }
+
+            val session = AgentSession(
+                driver = driver,
+                memory = memory,
+                sandbox = sandbox,
+                llm = llm,
+                configProvider = { ProviderClient.RequestConfig("openrouter", "k", "anthropic/claude-haiku-4.5", "s") },
+            )
+            val res = session.runTurn("Capture and update plan")
+            assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
+
+            val m = turn2Messages!!
+            // Expect: system(0), user(1), assistant(2), tool(c_shot)(3), tool(c_plan)(4), user(image)(5)
+            assertEquals(6, m.length())
+            assertEquals("assistant", m.getJSONObject(2).getString("role"))
+            assertEquals("tool", m.getJSONObject(3).getString("role"))
+            assertEquals("c_shot", m.getJSONObject(3).getString("tool_call_id"))
+            assertEquals("tool", m.getJSONObject(4).getString("role"))
+            assertEquals("c_plan", m.getJSONObject(4).getString("tool_call_id"))
+            assertTrue(m.getJSONObject(4).getString("content").startsWith("Plan updated"))
+            assertEquals("user", m.getJSONObject(5).getString("role"))
+            assertEquals("image_url", m.getJSONObject(5).getJSONArray("content").getJSONObject(1).getString("type"))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun compactionDoesNotThrashOnBase64Screenshots() {
+        val dir = Files.createTempDirectory("aato-compact-img-test")
+        try {
+            val driver = FakeDriver()
+            val memory = MemoryStore(dir)
+            val hugeBase64 = "A".repeat(120_000)
+            var execCount = 0
+            val sandbox = object : SandboxExecutor {
+                override fun exec(command: String): SandboxExecutor.ExecResult {
+                    execCount++
+                    return if (execCount <= 2) {
+                        SandboxExecutor.ExecResult(
+                            stdout = "Captured\n",
+                            screenshot = SurfaceDriver.ScreenshotData("image/jpeg", hugeBase64, 540, 1200),
+                        )
+                    } else {
+                        SandboxExecutor.ExecResult("Page $execCount ok\n")
+                    }
+                }
+            }
+
+            var compactionCalls = 0
+            var stepCalls = 0
+            val llm = object : LlmBackend {
+                override fun chat(config: ProviderClient.RequestConfig, messages: JSONArray, tools: JSONArray): ProviderClient.ChatResponse {
+                    compactionCalls++
+                    return ProviderClient.ChatResponse("summary", emptyList(), JSONObject().put("role", "assistant").put("content", "summary"))
+                }
+
+                override fun chatStream(
+                    config: ProviderClient.RequestConfig,
+                    messages: JSONArray,
+                    tools: JSONArray,
+                    onDelta: (StreamDelta) -> Unit,
+                ): ProviderClient.ChatResponse {
+                    stepCalls++
+                    return if (stepCalls <= 12) {
+                        toolResp("c_$stepCalls", "sh", JSONObject().put("status", "Step $stepCalls").put("command", "phone snap"))
+                    } else {
+                        toolResp("c_done", "done", JSONObject().put("title", "Done").put("body", "Ok"))
+                    }
+                }
+                override fun cancelActive() {}
+            }
+
+            val session = AgentSession(
+                driver = driver,
+                memory = memory,
+                sandbox = sandbox,
+                llm = llm,
+                configProvider = { ProviderClient.RequestConfig("opencode-zen", "k", "muse-ember-1.1", "s", reasoningEffort = "medium") },
+            )
+            val res = session.runTurn("Take 2 screenshots then inspect 10 pages")
+            assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
+            assertEquals("Two screenshots with small text must not trigger compaction thrashing", 0, compactionCalls)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun staleToolPruningBatchesMutationsToPreservePrefixCache() {
+        val dir = Files.createTempDirectory("aato-batch-prune-test")
+        try {
+            val driver = FakeDriver()
+            val memory = MemoryStore(dir)
+            val bulkySnap = "PKG=com.example\n" + (1..30).joinToString("\n") { "@e$it Row $it text content here (100,${it * 20})" }
+            var step = 0
+            val sandbox = object : SandboxExecutor {
+                override fun exec(command: String) = SandboxExecutor.ExecResult("$bulkySnap\nstep=${++step}")
+            }
+
+            val seenHistories = mutableListOf<JSONArray>()
+            var callNum = 0
+            val llm = object : LlmBackend {
+                override fun chat(config: ProviderClient.RequestConfig, messages: JSONArray, tools: JSONArray): ProviderClient.ChatResponse {
+                    seenHistories.add(JSONArray(messages.toString()))
+                    callNum++
+                    return if (callNum <= 14) {
+                        toolResp("c_$callNum", "sh", JSONObject().put("status", "Step $callNum").put("command", "phone snap"))
+                    } else {
+                        toolResp("c_done", "done", JSONObject().put("title", "Done").put("body", "Ok"))
+                    }
+                }
+                override fun cancelActive() {}
+            }
+
+            val session = AgentSession(
+                driver = driver,
+                memory = memory,
+                sandbox = sandbox,
+                llm = llm,
+                configProvider = { ProviderClient.RequestConfig("opencode-zen", "k", "muse-ember-1.1", "s") },
+            )
+            val res = session.runTurn("Walk 14 screens")
+            assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
+
+            var prefixMutations = 0
+            for (i in 1 until seenHistories.size) {
+                val prev = seenHistories[i - 1]
+                val curr = seenHistories[i]
+                var mutated = false
+                for (j in 0 until prev.length()) {
+                    if (prev.getJSONObject(j).toString() != curr.getJSONObject(j).toString()) {
+                        mutated = true
+                        break
+                    }
+                }
+                if (mutated) prefixMutations++
+            }
+            assertTrue("Expected at most 2 batch prunes across 15 steps (not 8 per-step busts), got $prefixMutations", prefixMutations in 1..2)
+            assertTrue("Batch pruning must still compact old bulky outputs", seenHistories.last().toString().contains("[pruned "))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun realTextCompactionDisablesStreamReasoningAndPromptCaching() {
+        val dir = Files.createTempDirectory("aato-compact-cfg-test")
+        try {
+            val driver = FakeDriver()
+            val memory = MemoryStore(dir)
+            val hugeText = "X".repeat(15_500)
+            var step = 0
+            val sandbox = object : SandboxExecutor {
+                override fun exec(command: String) = SandboxExecutor.ExecResult("Page ${++step}\n$hugeText")
+            }
+
+            var capturedCompactCfg: ProviderClient.RequestConfig? = null
+            var stepCalls = 0
+            val llm = object : LlmBackend {
+                override fun chat(config: ProviderClient.RequestConfig, messages: JSONArray, tools: JSONArray): ProviderClient.ChatResponse {
+                    capturedCompactCfg = config
+                    return ProviderClient.ChatResponse("Concise summary", emptyList(), JSONObject().put("role", "assistant").put("content", "Concise summary"))
+                }
+
+                override fun chatStream(
+                    config: ProviderClient.RequestConfig,
+                    messages: JSONArray,
+                    tools: JSONArray,
+                    onDelta: (StreamDelta) -> Unit,
+                ): ProviderClient.ChatResponse {
+                    stepCalls++
+                    return if (stepCalls <= 11) {
+                        toolResp("c_$stepCalls", "sh", JSONObject().put("status", "Step $stepCalls").put("command", "phone snap"))
+                    } else {
+                        toolResp("c_done", "done", JSONObject().put("title", "Done").put("body", "Ok"))
+                    }
+                }
+                override fun cancelActive() {}
+            }
+
+            val session = AgentSession(
+                driver = driver,
+                memory = memory,
+                sandbox = sandbox,
+                llm = llm,
+                configProvider = {
+                    ProviderClient.RequestConfig(
+                        provider = "openrouter",
+                        apiKey = "k",
+                        model = "anthropic/claude-haiku-4.5",
+                        sessionId = "s",
+                        reasoningEffort = "medium",
+                        promptCaching = true,
+                        stream = true,
+                    )
+                },
+            )
+            val res = session.runTurn("Read large text pages")
+            assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
+            val cfg = capturedCompactCfg
+            assertNotNull("Expected compaction to trigger on >95K real text chars", cfg)
+            assertEquals(false, cfg!!.stream)
+            assertEquals("off", cfg.reasoningEffort)
+            assertEquals(false, cfg.promptCaching)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun screenshotPruningUsesHysteresisToAvoidPerScreenshotCacheBust() {
+        val dir = Files.createTempDirectory("aato-shot-hyst-test")
+        try {
+            val driver = FakeDriver()
+            val memory = MemoryStore(dir)
+            var n = 0
+            val sandbox = object : SandboxExecutor {
+                override fun exec(command: String) = SandboxExecutor.ExecResult(
+                    stdout = "Shot ${++n}\n",
+                    screenshot = SurfaceDriver.ScreenshotData("image/jpeg", "AAAA$n", 540, 1200),
+                )
+            }
+
+            val imageCountsPerStep = mutableListOf<Int>()
+            var callNum = 0
+            val llm = object : LlmBackend {
+                override fun chat(config: ProviderClient.RequestConfig, messages: JSONArray, tools: JSONArray): ProviderClient.ChatResponse {
+                    var imgs = 0
+                    for (i in 0 until messages.length()) {
+                        val content = messages.getJSONObject(i).optJSONArray("content") ?: continue
+                        for (j in 0 until content.length()) {
+                            if (content.optJSONObject(j)?.optString("type") == "image_url") imgs++
+                        }
+                    }
+                    imageCountsPerStep.add(imgs)
+                    callNum++
+                    return if (callNum <= 5) {
+                        toolResp("s_$callNum", "sh", JSONObject().put("status", "Shot $callNum").put("command", "phone screenshot"))
+                    } else {
+                        toolResp("s_done", "done", JSONObject().put("title", "Done").put("body", "Ok"))
+                    }
+                }
+                override fun cancelActive() {}
+            }
+
+            val session = AgentSession(
+                driver = driver,
+                memory = memory,
+                sandbox = sandbox,
+                llm = llm,
+                configProvider = { ProviderClient.RequestConfig("opencode-zen", "k", "muse-ember-1.1", "s") },
+            )
+            val res = session.runTurn("Capture 5 screenshots")
+            assertEquals(AgentSession.TurnResult.Outcome.DONE, res.outcome)
+            // Steps 1..5 see 0, 1, 2, 3, 4 images (no mutation on 4th!), then step 6 batch-prunes 5 -> 3.
+            assertEquals(listOf(0, 1, 2, 3, 4, 3), imageCountsPerStep)
         } finally {
             dir.toFile().deleteRecursively()
         }

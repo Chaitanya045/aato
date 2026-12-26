@@ -330,6 +330,9 @@ class ProviderClient(
             PROVIDER_OPENROUTER -> {
                 headers["HTTP-Referer"] = "https://aato.sharath.page"
                 headers["X-Title"] = "Aato"
+                if (config.sessionId.isNotBlank()) {
+                    headers["x-session-id"] = config.sessionId.take(256)
+                }
             }
             PROVIDER_OPENCODE_GO, PROVIDER_OPENCODE_ZEN -> {
                 headers["x-opencode-session"] = config.sessionId
@@ -384,6 +387,19 @@ class ProviderClient(
             if (config.stream) {
                 put("stream", true)
                 put("stream_options", JSONObject().put("include_usage", true))
+            }
+            if (config.provider == PROVIDER_OPENROUTER && config.sessionId.isNotBlank()) {
+                put("session_id", config.sessionId.take(256))
+            }
+            if (config.promptCaching) {
+                when (config.provider) {
+                    PROVIDER_OPENROUTER -> if (isOpenRouterAnthropicModel(config.model)) {
+                        put("cache_control", JSONObject().put("type", "ephemeral"))
+                    }
+                    PROVIDER_OPENAI -> if (config.sessionId.isNotBlank()) {
+                        put("prompt_cache_key", config.sessionId.take(64))
+                    }
+                }
             }
         }
         val headers = baseHeaders(config, acceptSse = config.stream).apply {
@@ -659,6 +675,13 @@ class ProviderClient(
             }
             if (config.stream) {
                 put("stream", true)
+            }
+            if (config.promptCaching && config.sessionId.isNotBlank() &&
+                (config.provider == PROVIDER_OPENAI ||
+                    config.provider == PROVIDER_OPENCODE_ZEN ||
+                    config.provider == PROVIDER_OPENCODE_GO)
+            ) {
+                put("prompt_cache_key", config.sessionId.take(64))
             }
         }
         val headers = baseHeaders(config, acceptSse = config.stream).apply {
@@ -998,6 +1021,9 @@ class ProviderClient(
                 } else {
                     put("system", systemText)
                 }
+            }
+            if (config.promptCaching) {
+                markAnthropicConversationCacheBreakpoint(anthropicMsgs)
             }
             put("messages", anthropicMsgs)
             if (anthropicTools.length() > 0) put("tools", anthropicTools)
@@ -1647,6 +1673,32 @@ class ProviderClient(
             ?: obj.optString("message").takeIf { it.isNotBlank() }
             ?: raw.take(260)
     }.getOrDefault(raw.take(260))
+
+    private fun isOpenRouterAnthropicModel(model: String): Boolean {
+        val m = model.trim().lowercase(Locale.ROOT)
+        return m.startsWith("anthropic/") || m.startsWith("claude-")
+    }
+
+    private fun markAnthropicConversationCacheBreakpoint(anthropicMsgs: JSONArray) {
+        for (i in anthropicMsgs.length() - 1 downTo 0) {
+            val msg = anthropicMsgs.optJSONObject(i) ?: continue
+            if (msg.optString("role") != "user") continue
+            val content = msg.optJSONArray("content") ?: continue
+            for (j in content.length() - 1 downTo 0) {
+                val block = content.optJSONObject(j) ?: continue
+                val eligible = when (block.optString("type")) {
+                    "text" -> block.optString("text").isNotBlank()
+                    "tool_result" -> block.optString("content").isNotBlank()
+                    "image" -> !block.optJSONObject("source")?.optString("data").isNullOrBlank()
+                    else -> false
+                }
+                if (eligible) {
+                    block.put("cache_control", JSONObject().put("type", "ephemeral"))
+                    return
+                }
+            }
+        }
+    }
 
     private fun JSONObject.optStringNonNull(key: String): String? =
         if (!has(key) || isNull(key)) null else optString(key)
