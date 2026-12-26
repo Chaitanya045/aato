@@ -58,8 +58,9 @@ It is time for your nightly dream & memory consolidation pass. Reflect quietly o
 3. **Consolidate durable memory:**
    - Distill lasting user preferences, facts, contacts, habits, and corrections into `/memory/values.md` and focused `/memory/notes/<topic>.md` files.
    - Deduplicate, merge, and prune stale or contradictory notes so `/memory/` stays crisp and accurate.
-4. **Create & upgrade skills (`/memory/skills/<app>.md`):**
+4. **Create & upgrade skills (`/memory/skills/<app>.md`) & local `$0` macros:**
    - Wherever you see repeated workflows, retries, wrong taps, or multi-step processes that worked well, write or refine a concise playbook in `/memory/skills/<app>.md` (exact package name, fast UI shortcuts, gotchas to avoid) so future runs succeed faster in fewer steps.
+   - If the user repeats the exact same deterministic multi-step phone/data routine, save it as a `$0` local macro via `macro save <name> --trigger "<phrase>" --cmd "<cmd1>" --cmd "<cmd2>"` so future runs replay locally without an LLM call.
 5. **Log reflection:** Append a concise dated entry to `/memory/notes/dream-log.md` summarizing what memories and skills you created or updated, then finish quietly with `done`.
                 """.trimIndent(),
                 cooldownMinutes = 1200,

@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import page.sharath.aato.core.AgentSession
 import page.sharath.aato.core.AsrClient
+import page.sharath.aato.core.MacroStore
 import page.sharath.aato.core.MemoryStore
 import page.sharath.aato.core.PolicyGuard
 import page.sharath.aato.core.ProviderClient
@@ -29,6 +30,8 @@ class AatoApp : Application() {
     lateinit var ledger: NotificationLedger
         private set
     lateinit var routines: RoutineStore
+        private set
+    lateinit var macros: MacroStore
         private set
     lateinit var chats: ChatStore
         private set
@@ -103,6 +106,7 @@ class AatoApp : Application() {
         memory = MemoryStore(memDir.toPath())
         ledger = NotificationLedger(File(memDir, "ledger/notifications.jsonl"), policy)
         routines = RoutineStore(File(memDir, "routines.json"))
+        macros = MacroStore(File(memDir, "macros.json"))
         chats = ChatStore(filesDir)
         providerClient = ProviderClient()
         asrClient = AsrClient()
