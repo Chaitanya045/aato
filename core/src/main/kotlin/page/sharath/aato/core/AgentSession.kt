@@ -1029,6 +1029,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         }
         val tcs = msg.optJSONArray("tool_calls")
         if (tcs != null) chars += tcs.toString().length
+        chars += msg.optString("reasoning_content", "").length + msg.optString("reasoning", "").length
         return chars
     }
 

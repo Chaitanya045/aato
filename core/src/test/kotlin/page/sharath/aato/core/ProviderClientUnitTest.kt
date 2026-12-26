@@ -9,12 +9,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.EOFException
 import java.io.IOException
 import java.io.StringReader
+import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLHandshakeException
 
 class ProviderClientUnitTest {
 
@@ -209,6 +217,7 @@ class ProviderClientUnitTest {
 
             val thinkingText = deltas.filterIsInstance<StreamDelta.Thinking>().joinToString("") { it.text }
             assertEquals("Let me check the screen.", thinkingText)
+            assertEquals("Let me check the screen.", resp.rawAssistantMessage.optString("reasoning_content"))
             val streamedText = deltas.filterIsInstance<StreamDelta.Text>().joinToString("") { it.text }
             assertEquals("Checking now.", streamedText)
             assertEquals(1, deltas.filterIsInstance<StreamDelta.ToolCallStart>().size)
@@ -665,6 +674,230 @@ class ProviderClientUnitTest {
             val key = seenBody.get().optString("prompt_cache_key")
             assertEquals(64, key.length)
             assertEquals(longSessionId.take(64), key)
+        }
+    }
+
+    @Test
+    fun chatCompletionsSsePreservesReasoningKeyWhenOnlyReasoningEmitted() {
+        val sseBody = buildString {
+            append("data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan step 1. \"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"reasoning\":\"Call tool.\"}}]}\n\n")
+            append("data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\n")
+            append("data: [DONE]\n\n")
+        }
+        withMockServer(
+            handler = { _, _, _, _ ->
+                MockHttpResponse(200, "text/event-stream; charset=utf-8", sseBody)
+            }
+        ) { baseUrl ->
+            val client = ProviderClient(retryBaseDelayMs = 10L)
+            val cfg = ProviderClient.RequestConfig(
+                provider = ProviderClient.PROVIDER_OPENROUTER,
+                apiKey = "k",
+                model = "deepseek/deepseek-r1-0528",
+                sessionId = "ses_r",
+                baseUrlOverride = baseUrl,
+                stream = true,
+            )
+            val resp = client.chatStream(cfg, sampleMessages(), sampleTools()) {}
+            assertEquals("Plan step 1. Call tool.", resp.rawAssistantMessage.optString("reasoning"))
+            assertTrue(!resp.rawAssistantMessage.has("reasoning_content"))
+        }
+    }
+
+    @Test
+    fun openRouterSkipsColdModelMetadataWhileOpenCodeAggregatorsKeepIt() {
+        val client = ProviderClient()
+        assertTrue(!client.requiresColdModelMetadata(ProviderClient.PROVIDER_OPENROUTER))
+        assertTrue(client.requiresColdModelMetadata(ProviderClient.PROVIDER_OPENCODE_ZEN))
+        assertTrue(client.requiresColdModelMetadata(ProviderClient.PROVIDER_OPENCODE_GO))
+        assertTrue(!client.requiresColdModelMetadata(ProviderClient.PROVIDER_OPENAI))
+        assertTrue(!client.requiresColdModelMetadata(ProviderClient.PROVIDER_ANTHROPIC))
+    }
+
+    @Test
+    fun retryRecoversPreHeaderTransportBlipsAndNeverDuplicatesAfterMidStreamDelta() {
+        // 1. Pre-header ConnectException and EOFException recover cleanly on retry
+        val connectAttempts = AtomicInteger(0)
+        val recoveredConn = SseStreamClient.executeWithRetry(
+            maxAttempts = 3,
+            baseDelayMs = 1L,
+            sleepFn = {},
+        ) { attempt ->
+            connectAttempts.incrementAndGet()
+            if (attempt == 0) throw ConnectException("Wi-Fi to 5G handoff")
+            if (attempt == 1) throw EOFException("Peer reset before headers")
+            "recovered"
+        }
+        assertEquals("recovered", recoveredConn)
+        assertEquals(3, connectAttempts.get())
+
+        // 2. Non-transient TLS handshake errors never retry
+        val sslAttempts = AtomicInteger(0)
+        try {
+            SseStreamClient.executeWithRetry(maxAttempts = 3, baseDelayMs = 1L, sleepFn = {}) {
+                sslAttempts.incrementAndGet()
+                throw SSLHandshakeException("Certificate invalid")
+            }
+            fail("Expected SSLHandshakeException")
+        } catch (_: SSLHandshakeException) {
+            assertEquals(1, sslAttempts.get())
+        }
+
+        // 3. Mid-stream timeout after delta emitted must NOT retry
+        val midAttempts = AtomicInteger(0)
+        val emitted = AtomicBoolean(false)
+        try {
+            SseStreamClient.executeWithRetry(
+                maxAttempts = 3,
+                baseDelayMs = 1L,
+                canRetry = { !emitted.get() },
+                sleepFn = {},
+            ) {
+                midAttempts.incrementAndGet()
+                emitted.set(true)
+                throw SocketTimeoutException("Mid-stream stall")
+            }
+            fail("Expected timeout IOException")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("timed out"))
+            assertEquals(1, midAttempts.get())
+        }
+
+        // 4. End-to-end ProviderClient.chatStream mid-stream socket reset emits delta once (no retry duplication)
+        val serverAttempts = AtomicInteger(0)
+        val firstDeltaReceived = CountDownLatch(1)
+        val ss = ServerSocket(0)
+        val port = ss.localPort
+        val serverThread = Thread {
+            try {
+                while (!ss.isClosed) {
+                    val sock = ss.accept()
+                    serverAttempts.incrementAndGet()
+                    try {
+                        val reader = BufferedReader(sock.getInputStream().reader(StandardCharsets.UTF_8))
+                        var line: String? = reader.readLine()
+                        var contentLen = 0
+                        while (line != null && line.isNotEmpty()) {
+                            if (line.lowercase().startsWith("content-length:")) {
+                                contentLen = line.substringAfter(":").trim().toInt()
+                            }
+                            line = reader.readLine()
+                        }
+                        if (contentLen > 0) {
+                            val buf = CharArray(contentLen)
+                            var read = 0
+                            while (read < contentLen) {
+                                val r = reader.read(buf, read, contentLen - read)
+                                if (r < 0) break
+                                read += r
+                            }
+                        }
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        val chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"
+                        out.write(hdr.toByteArray(StandardCharsets.UTF_8))
+                        out.write((Integer.toHexString(chunk1.length) + "\r\n" + chunk1 + "\r\n").toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                        // Wait until client actually observes chunk1 before forcing TCP RST
+                        firstDeltaReceived.await(5, TimeUnit.SECONDS)
+                        sock.setSoLinger(true, 0)
+                        sock.close()
+                    } catch (_: Exception) {
+                        runCatching { sock.close() }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+        try {
+            val client = ProviderClient(retryBaseDelayMs = 10L)
+            val cfg = ProviderClient.RequestConfig(
+                provider = ProviderClient.PROVIDER_OPENAI,
+                apiKey = "k",
+                model = "gpt-4o",
+                sessionId = "s",
+                baseUrlOverride = "http://127.0.0.1:$port",
+                protocolOverride = "chat-completions",
+                stream = true,
+            )
+            val streamed = StringBuilder()
+            try {
+                client.chatStream(cfg, sampleMessages(), JSONArray()) { d ->
+                    if (d is StreamDelta.Text) {
+                        streamed.append(d.text)
+                        firstDeltaReceived.countDown()
+                    }
+                }
+                fail("Expected mid-stream IOException on TCP RST")
+            } catch (_: IOException) {
+                assertEquals("Hello ", streamed.toString())
+                assertEquals("Must not retry after partial delta was streamed", 1, serverAttempts.get())
+            }
+        } finally {
+            runCatching { ss.close() }
+        }
+    }
+
+    @Test
+    fun openAiChatCompletionsStripsUnsupportedReasoningFieldsWithoutMutatingHistory() {
+        val seenBody = AtomicReference<JSONObject>()
+        val okResp = """{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":50,"completion_tokens":2,"total_tokens":52}}"""
+        val historyWithReasoning = JSONArray()
+            .put(JSONObject().put("role", "system").put("content", "You are Aato."))
+            .put(JSONObject().put("role", "user").put("content", "Check battery"))
+            .put(
+                JSONObject()
+                    .put("role", "assistant")
+                    .put("content", "Checking")
+                    .put("reasoning_content", "Hidden chain of thought")
+                    .put("reasoning", "Extra reasoning field")
+            )
+            .put(JSONObject().put("role", "user").put("content", "Continue"))
+
+        withMockServer(
+            handler = { _, _, _, body ->
+                seenBody.set(JSONObject(body))
+                MockHttpResponse(200, "application/json", okResp)
+            }
+        ) { baseUrl ->
+            val client = ProviderClient()
+            // 1. OpenAI chat-completions strips reasoning_content & reasoning without mutating original array
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENAI,
+                    apiKey = "k",
+                    model = "gpt-4o",
+                    sessionId = "ses_1",
+                    baseUrlOverride = baseUrl,
+                    stream = false,
+                ),
+                historyWithReasoning,
+                JSONArray(),
+            )
+            val openAiAsst = seenBody.get().getJSONArray("messages").getJSONObject(2)
+            assertTrue(!openAiAsst.has("reasoning_content"))
+            assertTrue(!openAiAsst.has("reasoning"))
+            // Original history stays intact for subsequent turns on reasoning models
+            assertEquals("Hidden chain of thought", historyWithReasoning.getJSONObject(2).optString("reasoning_content"))
+
+            // 2. OpenRouter preserves reasoning_content for multi-step reasoning models
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENROUTER,
+                    apiKey = "k",
+                    model = "deepseek/deepseek-r1-0528",
+                    sessionId = "ses_2",
+                    baseUrlOverride = baseUrl,
+                    stream = false,
+                ),
+                historyWithReasoning,
+                JSONArray(),
+            )
+            val orAsst = seenBody.get().getJSONArray("messages").getJSONObject(2)
+            assertEquals("Hidden chain of thought", orAsst.optString("reasoning_content"))
         }
     }
 }

@@ -1,7 +1,11 @@
 package page.sharath.aato.core
 
 import java.io.BufferedReader
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Locale
 import java.util.concurrent.ThreadLocalRandom
@@ -122,6 +126,13 @@ object SseStreamClient {
     fun isRetryableStatus(statusCode: Int): Boolean =
         statusCode == 429 || statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504
 
+    fun isRetryableTransportError(e: IOException): Boolean =
+        e is SocketTimeoutException ||
+            e is ConnectException ||
+            e is EOFException ||
+            e is NoRouteToHostException ||
+            e is SocketException
+
     /**
      * Parses a numeric `Retry-After` header (seconds, integer or decimal) into milliseconds,
      * capped at [maxDelayMs]. Returns `null` if missing or non-numeric.
@@ -154,7 +165,8 @@ object SseStreamClient {
 
     /**
      * Executes [block] with up to [maxAttempts] attempts on retryable HTTP statuses
-     * (`429`, `500`, `502`, `503`, `504`) or [SocketTimeoutException].
+     * (`429`, `500`, `502`, `503`, `504`) or transient transport errors when [canRetry]
+     * returns true (e.g. before any streaming delta has been emitted).
      * Never retries when [isCancelled] returns true.
      */
     fun <T> executeWithRetry(
@@ -162,6 +174,7 @@ object SseStreamClient {
         baseDelayMs: Long = DEFAULT_BASE_DELAY_MS,
         maxDelayMs: Long = MAX_RETRY_DELAY_MS,
         isCancelled: () -> Boolean = { false },
+        canRetry: () -> Boolean = { true },
         sleepFn: (Long) -> Unit = { Thread.sleep(it) },
         block: (attempt: Int) -> T,
     ): T {
@@ -175,17 +188,22 @@ object SseStreamClient {
                 return block(attempt)
             } catch (e: HttpStatusException) {
                 lastErr = e
-                val canRetry = !isCancelled() && isRetryableStatus(e.statusCode) && attempt + 1 < totalAttempts
-                if (!canRetry) throw e
+                val retry = !isCancelled() && canRetry() && isRetryableStatus(e.statusCode) && attempt + 1 < totalAttempts
+                if (!retry) throw e
                 val delayMs = computeBackoffDelayMs(attempt, e.retryAfterHeader, baseDelayMs, maxDelayMs)
                 sleepBeforeRetry(delayMs, isCancelled, sleepFn, e)
-            } catch (e: SocketTimeoutException) {
-                val timeoutErr = IOException("Request timed out. Check your connection and retry.", e)
-                lastErr = timeoutErr
-                val canRetry = !isCancelled() && attempt + 1 < totalAttempts
-                if (!canRetry) throw timeoutErr
+            } catch (e: IOException) {
+                if (!isRetryableTransportError(e)) throw e
+                val err = if (e is SocketTimeoutException) {
+                    IOException("Request timed out. Check your connection and retry.", e)
+                } else {
+                    e
+                }
+                lastErr = err
+                val retry = !isCancelled() && canRetry() && attempt + 1 < totalAttempts
+                if (!retry) throw err
                 val delayMs = computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs)
-                sleepBeforeRetry(delayMs, isCancelled, sleepFn, timeoutErr)
+                sleepBeforeRetry(delayMs, isCancelled, sleepFn, err)
             }
         }
         throw lastErr ?: IOException("Request failed.")

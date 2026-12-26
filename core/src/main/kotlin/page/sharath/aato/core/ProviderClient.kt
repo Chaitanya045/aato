@@ -271,12 +271,11 @@ class ProviderClient(
     ): ChatResponse {
         activeCancelled.set(false)
 
-        val isLiveFetchedProvider = config.provider == PROVIDER_OPENCODE_GO ||
-            config.provider == PROVIDER_OPENCODE_ZEN ||
-            config.provider == PROVIDER_OPENROUTER
+        val needsLiveModelMetadata = requiresColdModelMetadata(config.provider)
 
-        // Ensure model metadata is loaded on cold start when talking to live aggregator providers
-        if (config.baseUrlOverride.isNullOrBlank() && isLiveFetchedProvider && modelCache[config.provider].isNullOrEmpty()) {
+        // Ensure per-model protocol/baseUrl metadata is loaded on cold start for OpenCode aggregators.
+        // OpenRouter always routes via chat-completions + OPENROUTER_BASE, so skip its ~1 MB catalog fetch here.
+        if (config.baseUrlOverride.isNullOrBlank() && needsLiveModelMetadata && modelCache[config.provider].isNullOrEmpty()) {
             runCatching { fetchModels(config.provider) }
         }
         val modelInfo = modelCache[config.provider]?.firstOrNull { it.id == config.model }
@@ -302,13 +301,25 @@ class ProviderClient(
             throw IllegalArgumentException("Base URL is required for custom provider.")
         }
 
+        val emittedDelta = AtomicBoolean(false)
+        val trackedDelta: (StreamDelta) -> Unit = { delta ->
+            if (delta !is StreamDelta.UsageUpdate) {
+                emittedDelta.set(true)
+            }
+            onDelta(delta)
+        }
+        val canRetry = { !emittedDelta.get() }
+
         return when (protocol) {
-            "messages" -> chatAnthropic(config, baseUrl, messages, tools, onDelta)
-            "responses" -> chatOpenAiResponses(config, baseUrl, messages, tools, onDelta)
-            "generate-content" -> chatGemini(config, baseUrl, messages, tools, onDelta)
-            else -> chatOpenAiCompat(config, baseUrl, messages, tools, onDelta)
+            "messages" -> chatAnthropic(config, baseUrl, messages, tools, trackedDelta, canRetry)
+            "responses" -> chatOpenAiResponses(config, baseUrl, messages, tools, trackedDelta, canRetry)
+            "generate-content" -> chatGemini(config, baseUrl, messages, tools, trackedDelta, canRetry)
+            else -> chatOpenAiCompat(config, baseUrl, messages, tools, trackedDelta, canRetry)
         }
     }
+
+    internal fun requiresColdModelMetadata(provider: String): Boolean =
+        provider == PROVIDER_OPENCODE_GO || provider == PROVIDER_OPENCODE_ZEN
 
     private fun inferProtocolFromModelId(model: String): String {
         val id = model.lowercase(Locale.ROOT)
@@ -375,10 +386,16 @@ class ProviderClient(
         messages: JSONArray,
         tools: JSONArray,
         onDelta: (StreamDelta) -> Unit,
+        canRetry: () -> Boolean,
     ): ChatResponse {
+        val outgoingMessages = if (config.provider == PROVIDER_OPENAI) {
+            stripOpenAiUnsupportedReasoningFields(messages)
+        } else {
+            messages
+        }
         val body = JSONObject().apply {
             put("model", config.model)
-            put("messages", messages)
+            put("messages", outgoingMessages)
             if (tools.length() > 0) {
                 put("tools", tools)
                 put("tool_choice", "auto")
@@ -411,6 +428,7 @@ class ProviderClient(
             urlStr = "$baseUrl/chat/completions",
             headers = headers,
             jsonBody = body.toString(),
+            canRetry = canRetry,
             onSse = { reader -> parseOpenAiCompatSse(reader, config.model, startMs, onDelta) },
             onJson = { raw -> parseOpenAiCompatJson(raw, config.model, startMs) },
         )
@@ -430,6 +448,8 @@ class ProviderClient(
         )
 
         val textBuf = StringBuilder()
+        val reasoningBuf = StringBuilder()
+        var reasoningKey: String? = null
         val callMap = LinkedHashMap<Int, MutableCall>()
         var promptTokens = 0
         var completionTokens = 0
@@ -473,8 +493,14 @@ class ProviderClient(
             if (choices.length() == 0) return@readSseEvents
             val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return@readSseEvents
 
-            val reasoning = delta.optStringNonNull("reasoning_content") ?: delta.optStringNonNull("reasoning")
+            val rc = delta.optStringNonNull("reasoning_content")
+            val rFallback = if (rc.isNullOrEmpty()) delta.optStringNonNull("reasoning") else null
+            val reasoning = rc?.takeIf { it.isNotEmpty() } ?: rFallback
             if (!reasoning.isNullOrEmpty()) {
+                if (reasoningKey == null) {
+                    reasoningKey = if (!rc.isNullOrEmpty()) "reasoning_content" else "reasoning"
+                }
+                reasoningBuf.append(reasoning)
                 markTtft()
                 onDelta(StreamDelta.Thinking(reasoning))
             }
@@ -528,6 +554,9 @@ class ProviderClient(
         }
         val content = textBuf.toString().ifEmpty { null }
         val rawMsg = JSONObject().put("role", "assistant").put("content", content ?: JSONObject.NULL)
+        if (reasoningBuf.isNotEmpty()) {
+            rawMsg.put(reasoningKey ?: "reasoning_content", reasoningBuf.toString())
+        }
         if (synthToolCalls.length() > 0) rawMsg.put("tool_calls", synthToolCalls)
 
         val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
@@ -592,6 +621,7 @@ class ProviderClient(
         openAiMessages: JSONArray,
         openAiTools: JSONArray,
         onDelta: (StreamDelta) -> Unit,
+        canRetry: () -> Boolean,
     ): ChatResponse {
         var instructions = ""
         val input = JSONArray()
@@ -693,6 +723,7 @@ class ProviderClient(
             urlStr = "$baseUrl/responses",
             headers = headers,
             jsonBody = body.toString(),
+            canRetry = canRetry,
             onSse = { reader -> parseOpenAiResponsesSse(reader, config.model, startMs, onDelta) },
             onJson = { raw -> parseOpenAiResponsesJson(raw, config.model, startMs) },
         )
@@ -920,6 +951,7 @@ class ProviderClient(
         openAiMessages: JSONArray,
         openAiTools: JSONArray,
         onDelta: (StreamDelta) -> Unit,
+        canRetry: () -> Boolean,
     ): ChatResponse {
         var systemText = ""
         val anthropicMsgs = JSONArray()
@@ -1039,6 +1071,7 @@ class ProviderClient(
             urlStr = "$baseUrl/messages",
             headers = headers,
             jsonBody = body.toString(),
+            canRetry = canRetry,
             onSse = { reader -> parseAnthropicSse(reader, config.model, startMs, onDelta) },
             onJson = { raw -> parseAnthropicJson(raw, config.model, startMs) },
         )
@@ -1364,6 +1397,7 @@ class ProviderClient(
         openAiMessages: JSONArray,
         openAiTools: JSONArray,
         onDelta: (StreamDelta) -> Unit,
+        canRetry: () -> Boolean,
     ): ChatResponse {
         val (systemText, contents) = buildGeminiContents(openAiMessages)
 
@@ -1404,6 +1438,7 @@ class ProviderClient(
                 urlStr = nonStreamUrl,
                 headers = headers,
                 jsonBody = body.toString(),
+                canRetry = canRetry,
                 onSse = { reader -> parseGeminiSse(reader, config.model, startMs, onDelta) },
                 onJson = { raw -> parseGeminiJson(raw, config.model, startMs) },
             )
@@ -1414,6 +1449,7 @@ class ProviderClient(
                 urlStr = streamUrl,
                 headers = headers,
                 jsonBody = body.toString(),
+                canRetry = canRetry,
                 onSse = { reader -> parseGeminiSse(reader, config.model, startMs, onDelta) },
                 onJson = { raw -> parseGeminiJson(raw, config.model, startMs) },
             )
@@ -1423,6 +1459,7 @@ class ProviderClient(
                     urlStr = nonStreamUrl,
                     headers = headers,
                     jsonBody = body.toString(),
+                    canRetry = canRetry,
                     onSse = { reader -> parseGeminiSse(reader, config.model, startMs, onDelta) },
                     onJson = { raw -> parseGeminiJson(raw, config.model, startMs) },
                 )
@@ -1607,6 +1644,7 @@ class ProviderClient(
         urlStr: String,
         headers: Map<String, String>,
         jsonBody: String,
+        canRetry: () -> Boolean = { true },
         onSse: (BufferedReader) -> ChatResponse,
         onJson: (String) -> ChatResponse,
     ): ChatResponse {
@@ -1616,6 +1654,7 @@ class ProviderClient(
             baseDelayMs = retryBaseDelayMs,
             maxDelayMs = SseStreamClient.MAX_RETRY_DELAY_MS,
             isCancelled = { activeCancelled.get() },
+            canRetry = canRetry,
         ) {
             val conn = (URI(urlStr).toURL().openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -1673,6 +1712,31 @@ class ProviderClient(
             ?: obj.optString("message").takeIf { it.isNotBlank() }
             ?: raw.take(260)
     }.getOrDefault(raw.take(260))
+
+    private fun stripOpenAiUnsupportedReasoningFields(messages: JSONArray): JSONArray {
+        var needsCopy = false
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i) ?: continue
+            if (m.optString("role") == "assistant" && (m.has("reasoning_content") || m.has("reasoning"))) {
+                needsCopy = true
+                break
+            }
+        }
+        if (!needsCopy) return messages
+        val out = JSONArray()
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i)
+            if (m != null && m.optString("role") == "assistant" && (m.has("reasoning_content") || m.has("reasoning"))) {
+                val copy = JSONObject(m.toString())
+                copy.remove("reasoning_content")
+                copy.remove("reasoning")
+                out.put(copy)
+            } else {
+                out.put(messages.get(i))
+            }
+        }
+        return out
+    }
 
     private fun isOpenRouterAnthropicModel(model: String): Boolean {
         val m = model.trim().lowercase(Locale.ROOT)
