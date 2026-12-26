@@ -440,4 +440,76 @@ class ShellDispatcherAndRoutineTest {
             dir.toFile().deleteRecursively()
         }
     }
+
+    @Test
+    fun settingsOpenUrlIntentAndWaitSupportOptionalSnapFlag() {
+        var settleCalls = 0
+        val driver = object : SurfaceDriver {
+            private val st = SurfaceDriver.SurfaceState("com.android.settings", ".Display", "Settings", 0, 1080, 2400, false)
+            override fun getState() = st
+            override fun snapshot(includeAll: Boolean) = SurfaceDriver.Snapshot(
+                state = st,
+                elements = listOf(
+                    SurfaceDriver.ElementInfo("@e1", "android.widget.TextView", "Brightness level", bounds = SurfaceDriver.Bounds(0, 100, 1080, 200), clickable = true)
+                ),
+                elapsedMs = 5.0,
+                rawNodeCount = 3,
+            )
+            override fun screenshot(maxWidth: Int, quality: Int) = SurfaceDriver.ScreenshotData("image/jpeg", "AAAA", 540, 1200)
+            override fun tapRef(ref: String, longPress: Boolean) = "Tapped"
+            override fun tapPoint(x: Int, y: Int, longPress: Boolean) = "Tapped"
+            override fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean) = "Typed"
+            override fun swipe(direction: String, distanceRatio: Float, durationMs: Long) = "Swiped"
+            override fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = "Swiped"
+            override fun pressKey(key: String) = "Key"
+            override fun openApp(nameOrPackage: String) = "Opened"
+            override fun openUrl(url: String) = "Opened $url"
+            override fun openSettingsPanel(panel: String) = "Opened $panel settings"
+            override fun openIntent(uri: String, packageName: String?) = "Opened intent $uri"
+            override fun listApps(query: String?) = emptyList<SurfaceDriver.AppInfo>()
+            override fun waitFor(ms: Long?, text: String?, packageName: String?) = "Waited"
+            override fun waitForUiSettle(actionKind: String, beforeDigest: String?): String {
+                settleCalls++
+                return "settled"
+            }
+            override fun queryData(source: String, args: List<String>) = SurfaceDriver.DataQueryResult("")
+        }
+
+        val rSettings = PhoneCli.dispatchPhone(driver, listOf("settings", "display", "--snap"))
+        assertEquals(0, rSettings.exitCode)
+        assertTrue(rSettings.stdout.contains("Opened display settings"))
+        assertTrue(rSettings.stdout.contains("<untrusted_screen_data"))
+        assertEquals(1, settleCalls)
+
+        val rUrl = PhoneCli.dispatchPhone(driver, listOf("openurl", "https://example.com", "--snap"))
+        assertEquals(0, rUrl.exitCode)
+        assertTrue(rUrl.stdout.contains("<untrusted_screen_data"))
+        assertEquals(2, settleCalls)
+
+        val rIntent = PhoneCli.dispatchPhone(driver, listOf("intent", "tel:123", "--snap"))
+        assertEquals(0, rIntent.exitCode)
+        assertTrue(rIntent.stdout.contains("<untrusted_screen_data"))
+        assertEquals(3, settleCalls)
+
+        val rWait = PhoneCli.dispatchPhone(driver, listOf("wait", "100", "--snap"))
+        assertEquals(0, rWait.exitCode)
+        assertTrue(rWait.stdout.contains("Waited"))
+        assertTrue(rWait.stdout.contains("<untrusted_screen_data"))
+        // wait --snap must skip redundant waitForUiSettle after explicit wait
+        assertEquals(3, settleCalls)
+
+        // Soft errors (Failed to / BLOCKED: / Wait cancelled) must skip settle and snap
+        val softErrDriver = object : SurfaceDriver by driver {
+            override fun openSettingsPanel(panel: String) = "Failed to open settings panel '$panel'"
+            override fun openIntent(uri: String, packageName: String?) = "BLOCKED: disallowed intent"
+            override fun waitFor(ms: Long?, text: String?, packageName: String?) = "Wait cancelled"
+        }
+        val rFail = PhoneCli.dispatchPhone(softErrDriver, listOf("settings", "bad", "--snap"))
+        assertFalse(rFail.stdout.contains("<untrusted_screen_data"))
+        val rBlocked = PhoneCli.dispatchPhone(softErrDriver, listOf("intent", "bad://x", "--snap"))
+        assertFalse(rBlocked.stdout.contains("<untrusted_screen_data"))
+        val rCancel = PhoneCli.dispatchPhone(softErrDriver, listOf("wait", "500", "--snap"))
+        assertFalse(rCancel.stdout.contains("<untrusted_screen_data"))
+        assertEquals(3, settleCalls)
+    }
 }

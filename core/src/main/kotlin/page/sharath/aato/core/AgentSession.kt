@@ -144,8 +144,6 @@ class AgentSession(
         private const val COMPACT_CONTEXT_CHAR_BUDGET = 95_000
         private const val COMPACT_KEEP_TAIL_MESSAGES = 16
         private const val ESTIMATED_IMAGE_CHAR_EQUIVALENT = 4_000
-        private val ELAPSED_MS_REGEX = Regex("\\(\\d+(?:\\.\\d+)?ms\\)")
-        private val CLOCK_TIME_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
 
         private val STATIC_SYSTEM_PROMPT = """
 You are Aato, an autonomous personal AI agent running directly on the user's Android phone.
@@ -175,14 +173,14 @@ You can inspect and control apps on screen, query local data (Notification Ledge
 - `phone snap [--all]` | `phone find <query...>` — UI elements (`@e1`, `@e2`...) with 0..1000 coords
 - `phone screenshot` — live screenshot with Set-of-Mark `@eN` tags (auto-detects `FLAG_SECURE`)
 - `phone tap <@ref | x y> [--snap]` | `phone click <@ref> [--snap]` | `phone longpress <@ref | x y> [--snap]`
-- `phone tap_text <query...> [--exact] [--scroll] [--snap]` | `phone scroll_to <query...> [--dir up|down] [--max 5]`
+- `phone tap_text <query...> [--exact] [--scroll] [--snap]` | `phone scroll_to <query...> [--dir up|down] [--max 5] [--snap]`
 - `phone type <@ref | @focused> <text> [--clear] [--submit] [--snap]`
 - `phone swipe <up|down|left|right | x1 y1 x2 y2> [ms] [--snap]` | `phone scroll <down|up|left|right> [--snap]`
 - `phone key <back|home|recents|notifications|enter> [--snap]`
-- `phone open <app name | pkg | https://url> [--snap]` | `phone intent <uri> [--pkg <pkg>]` | `phone apps [query]`
-- `phone settings <wifi|bt|battery|location|display|app|notif|sound|accessibility>`
+- `phone open <app name | pkg | https://url> [--snap]` | `phone intent <uri> [--pkg <pkg>] [--snap]` | `phone apps [query]`
+- `phone settings <wifi|bt|battery|location|display|app|notif|sound|accessibility> [--snap]`
 - `phone clipboard [get | set <text...>]` | `phone notif_reply <key> <text...>`
-- `phone wait <ms | --text "..." | --app <pkg>>`
+- `phone wait <ms | --text "..." | --app <pkg>> [--snap]`
 - `data notifications [--since 7d] [--query "..."]` | `data active_notifs` | `data calendar [--days 14]` | `data contacts [query]` | `data sms [--limit 40] [--query "..."]` | `data clipboard` | `data device`
 - `history list [--since 24h|7d] [--limit 30]` — list all chat threads with message & tool counts
 - `history show <chatId|latest|current> [--tools] [--raw] [--limit 80] [--offset 0]` — inspect any thread's full conversation & tool calls/results
@@ -394,8 +392,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         var step = 0
         var lastRepeatSig = ""
         var repeatCount = 0
-        var lastSnapHash = 0
-        var stagnantSnapStreak = 0
+        val screenDiffTracker = ScreenDiffTracker()
 
         while (maxStepsPerTurn <= 0 || step < maxStepsPerTurn) {
             step++
@@ -728,20 +725,10 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                         steps.add(log)
                         listener.onCliLog(log)
 
-                        // OpenCode-style stagnant-screen & doom-loop detection (ignoring elapsedMs & clock drift)
+                        // Stagnant-screen, navigation loop, and 1-line screen-diff tracking (using unclipped output)
                         var harnessHint = ""
-                        if ((command.contains("phone snap") || command.contains("--snap")) && execRes.exitCode == 0) {
-                            val snapHash = normalizeSnapshotForHash(clipped).hashCode()
-                            if (snapHash == lastSnapHash) {
-                                stagnantSnapStreak++
-                                if (stagnantSnapStreak >= 2) {
-                                    stagnantSnapStreak = 0
-                                    harnessHint = "\n\n[Harness note: Screen snapshot was identical across consecutive checks. If your previous tap/scroll had no effect, switch approach: try `phone screenshot` + visual normalized 0..1000 coords, `phone click @eN`, `phone tap_text`, or scroll the inner list.]"
-                                }
-                            } else {
-                                lastSnapHash = snapHash
-                                stagnantSnapStreak = 0
-                            }
+                        if (execRes.exitCode == 0) {
+                            harnessHint = screenDiffTracker.observeShOutput(command, combined)
                         }
 
                         val sig = "$command|${clipped.take(120)}"
@@ -860,22 +847,6 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         "completed", "done", "complete" -> PlanStatus.COMPLETED
         "failed", "error", "blocked" -> PlanStatus.FAILED
         else -> PlanStatus.PENDING
-    }
-
-    private fun normalizeSnapshotForHash(output: String): String {
-        val screenSlice = run {
-            val tagIdx = output.indexOf("<untrusted_screen_data")
-            if (tagIdx >= 0) {
-                val appIdx = output.lastIndexOf("App:", startIndex = tagIdx)
-                if (appIdx >= 0) output.substring(appIdx) else output.substring(tagIdx)
-            } else {
-                output
-            }
-        }
-        return screenSlice
-            .replace(ELAPSED_MS_REGEX, "")
-            .replace(CLOCK_TIME_REGEX, "")
-            .trim()
     }
 
     private fun drainSteeringMessages(listener: Listener) {
