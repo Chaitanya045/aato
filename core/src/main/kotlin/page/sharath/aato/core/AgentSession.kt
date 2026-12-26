@@ -136,10 +136,14 @@ class AgentSession(
     companion object {
         private const val MAX_OUTPUT_CHARS = 16_000
         private const val MAX_RETAINED_IMAGES = 3
+        private const val IMAGE_PRUNE_HIGH_WATERMARK = MAX_RETAINED_IMAGES + 2
         private const val KEEP_RECENT_TOOL_OUTPUTS = 6
         private const val PRUNE_TOOL_CHAR_THRESHOLD = 700
+        private const val PRUNE_BATCH_MIN_OUTPUTS = 6
+        private const val PRUNE_BATCH_MIN_CHARS = 18_000
         private const val COMPACT_CONTEXT_CHAR_BUDGET = 95_000
         private const val COMPACT_KEEP_TAIL_MESSAGES = 16
+        private const val ESTIMATED_IMAGE_CHAR_EQUIVALENT = 4_000
         private val ELAPSED_MS_REGEX = Regex("\\(\\d+(?:\\.\\d+)?ms\\)")
         private val CLOCK_TIME_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
 
@@ -458,9 +462,21 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                 return TurnResult(TurnResult.Outcome.DONE, done = payload, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
             }
 
+            val pendingScreenshots = mutableListOf<JSONObject>()
+            fun flushPendingScreenshots() {
+                for (img in pendingScreenshots) {
+                    messages.put(img)
+                }
+                pendingScreenshots.clear()
+            }
+
             for (tcIdx in resp.toolCalls.indices) {
                 val tc = resp.toolCalls[tcIdx]
                 if (cancelled.get()) {
+                    for (remIdx in tcIdx until resp.toolCalls.size) {
+                        messages.put(toolMsg(resp.toolCalls[remIdx].id, "[Stopped before tool completed]"))
+                    }
+                    flushPendingScreenshots()
                     saveHistory()
                     listener.onStopped()
                     return TurnResult(TurnResult.Outcome.STOPPED, steps = steps, totalTokens = totalTokens, estCostUsd = estCost)
@@ -552,6 +568,10 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                             targetPackage = targetPkg,
                         )
                         messages.put(toolMsg(tc.id, "Paused (${inferredMode.name.lowercase()}) and asked user: ${payload.title}"))
+                        for (remIdx in (tcIdx + 1) until resp.toolCalls.size) {
+                            messages.put(toolMsg(resp.toolCalls[remIdx].id, "Skipped: turn paused by ask."))
+                        }
+                        flushPendingScreenshots()
                         saveHistory()
                         listener.onAsk(payload)
                         return TurnResult(TurnResult.Outcome.ASK, ask = payload, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
@@ -562,6 +582,10 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                             body = args.optString("body", ""),
                         )
                         messages.put(toolMsg(tc.id, "Completed: ${payload.title}"))
+                        for (remIdx in (tcIdx + 1) until resp.toolCalls.size) {
+                            messages.put(toolMsg(resp.toolCalls[remIdx].id, "Skipped: turn completed by done."))
+                        }
+                        flushPendingScreenshots()
                         saveHistory()
                         listener.onDone(payload)
                         return TurnResult(TurnResult.Outcome.DONE, done = payload, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
@@ -767,7 +791,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                                         )
                                     )
                             )
-                            messages.put(imgMsg)
+                            pendingScreenshots.add(imgMsg)
                         }
                     }
                     else -> {
@@ -780,6 +804,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                     }
                 }
             }
+            flushPendingScreenshots()
             saveHistory()
         }
 
@@ -941,30 +966,33 @@ You can inspect and control apps on screen, query local data (Notification Ledge
     }
 
     private fun pruneOldScreenshots() {
-        var seen = 0
+        val imageMsgIndices = mutableListOf<Int>()
         for (i in messages.length() - 1 downTo 0) {
             val m = messages.optJSONObject(i) ?: continue
             if (m.optString("role") != "user") continue
             val content = m.optJSONArray("content") ?: continue
-            var hasImg = false
             for (j in 0 until content.length()) {
                 if (content.optJSONObject(j)?.optString("type") == "image_url") {
-                    hasImg = true
+                    imageMsgIndices.add(i)
                     break
                 }
             }
-            if (hasImg) {
-                seen++
-                if (seen > MAX_RETAINED_IMAGES) {
-                    messages.put(i, JSONObject().put("role", "user").put("content", "[Earlier screenshot pruned]"))
-                }
-            }
+        }
+        // Batch-prune with hysteresis so every new screenshot doesn't mutate the prefix and bust KV cache.
+        if (imageMsgIndices.size < IMAGE_PRUNE_HIGH_WATERMARK) return
+        for (idx in MAX_RETAINED_IMAGES until imageMsgIndices.size) {
+            messages.put(imageMsgIndices[idx], JSONObject().put("role", "user").put("content", "[Earlier screenshot pruned]"))
         }
     }
 
-    /** OpenCode-style pruning: compact bulky old tool outputs (UI trees, data dumps) beyond the recent window. */
+    /**
+     * Batch-prunes bulky old tool outputs once enough stale outputs accumulate, avoiding
+     * per-step prefix mutations that invalidate provider KV caches on every turn.
+     */
     private fun pruneStaleToolOutputs() {
         var toolSeen = 0
+        val eligible = mutableListOf<Pair<JSONObject, String>>()
+        var eligibleChars = 0
         for (i in messages.length() - 1 downTo 1) {
             val m = messages.optJSONObject(i) ?: continue
             if (m.optString("role") != "tool") continue
@@ -972,10 +1000,36 @@ You can inspect and control apps on screen, query local data (Notification Ledge
             if (toolSeen <= KEEP_RECENT_TOOL_OUTPUTS) continue
             val content = m.optString("content", "")
             if (content.length > PRUNE_TOOL_CHAR_THRESHOLD && !content.startsWith("[pruned ")) {
-                val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty()
-                m.put("content", "[pruned ${content.length} chars from earlier tool output | $firstLine]")
+                eligible.add(m to content)
+                eligibleChars += content.length
             }
         }
+        if (eligible.size < PRUNE_BATCH_MIN_OUTPUTS && eligibleChars < PRUNE_BATCH_MIN_CHARS) return
+        for ((m, content) in eligible) {
+            val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty()
+            m.put("content", "[pruned ${content.length} chars from earlier tool output | $firstLine]")
+        }
+    }
+
+    private fun estimateMessageChars(msg: JSONObject): Int {
+        var chars = msg.optString("role", "").length + 16
+        val content = msg.opt("content")
+        when (content) {
+            is String -> chars += content.length
+            is JSONArray -> {
+                for (j in 0 until content.length()) {
+                    val part = content.optJSONObject(j) ?: continue
+                    chars += when (part.optString("type")) {
+                        "image_url" -> ESTIMATED_IMAGE_CHAR_EQUIVALENT
+                        "text" -> part.optString("text", "").length
+                        else -> part.toString().length
+                    }
+                }
+            }
+        }
+        val tcs = msg.optJSONArray("tool_calls")
+        if (tcs != null) chars += tcs.toString().length
+        return chars
     }
 
     /**
@@ -993,7 +1047,8 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         if (!force) {
             var totalChars = 0
             for (i in 0 until messages.length()) {
-                totalChars += messages.optJSONObject(i)?.toString()?.length ?: 0
+                val m = messages.optJSONObject(i) ?: continue
+                totalChars += estimateMessageChars(m)
             }
             if (totalChars <= COMPACT_CONTEXT_CHAR_BUDGET) return false
         }
@@ -1032,7 +1087,8 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                             )
                     )
                     .put(JSONObject().put("role", "user").put("content", transcript))
-                llm.chat(cfg, compactMsgs, JSONArray()).content?.trim()?.takeIf { it.isNotBlank() }
+                llm.chat(cfg.copy(stream = false, reasoningEffort = "off", promptCaching = false), compactMsgs, JSONArray())
+                    .content?.trim()?.takeIf { it.isNotBlank() }
             }.getOrNull()
         } else {
             null

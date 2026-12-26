@@ -536,4 +536,135 @@ class ProviderClientUnitTest {
         assertTrue(cost > 0.0)
         assertEquals(6_000L, SseStreamClient.parseRetryAfterMs("99"))
     }
+
+    @Test
+    fun openRouterAndAnthropicAndResponsesWirePromptCachingHeadersAndFields() {
+        val seenHeaders = AtomicReference<Map<String, List<String>>>()
+        val seenBody = AtomicReference<JSONObject>()
+
+        val okCompatResp = """{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":2,"total_tokens":102}}"""
+        withMockServer(
+            handler = { _, _, headers, body ->
+                seenHeaders.set(headers)
+                seenBody.set(JSONObject(body))
+                MockHttpResponse(200, "application/json", okCompatResp)
+            }
+        ) { baseUrl ->
+            val client = ProviderClient()
+            // 1. OpenRouter Anthropic model: gets x-session-id, session_id, AND top-level cache_control
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENROUTER,
+                    apiKey = "k",
+                    model = "anthropic/claude-haiku-4.5",
+                    sessionId = "ses_or_123",
+                    baseUrlOverride = baseUrl,
+                    promptCaching = true,
+                    stream = false,
+                ),
+                sampleMessages(),
+                sampleTools(),
+            )
+            assertEquals("ses_or_123", seenHeaders.get()["X-session-id"]?.firstOrNull())
+            assertEquals("ses_or_123", seenBody.get().optString("session_id"))
+            assertEquals("ephemeral", seenBody.get().optJSONObject("cache_control")?.optString("type"))
+
+            // 2. OpenRouter non-Anthropic model (even if slug mentions claude): gets session_id, omits Anthropic cache_control
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENROUTER,
+                    apiKey = "k",
+                    model = "community/claude-style-7b",
+                    sessionId = "ses_or_456",
+                    baseUrlOverride = baseUrl,
+                    promptCaching = true,
+                    stream = false,
+                ),
+                sampleMessages(),
+                sampleTools(),
+            )
+            assertEquals("ses_or_456", seenBody.get().optString("session_id"))
+            assertTrue(!seenBody.get().has("cache_control"))
+        }
+
+        // 3. Direct Anthropic Messages API: caches BOTH system AND last eligible user block (skipping blank text & empty tool_result)
+        val okAnthropicResp = """{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":100,"output_tokens":2}}"""
+        withMockServer(
+            handler = { _, _, _, body ->
+                seenBody.set(JSONObject(body))
+                MockHttpResponse(200, "application/json", okAnthropicResp)
+            }
+        ) { baseUrl ->
+            val client = ProviderClient()
+            val multiTurn = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", "You are Aato."))
+                .put(JSONObject().put("role", "user").put("content", "First request"))
+                .put(
+                    JSONObject()
+                        .put("role", "assistant")
+                        .put("content", JSONObject.NULL)
+                        .put(
+                            "tool_calls",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("id", "tc_empty")
+                                    .put("type", "function")
+                                    .put("function", JSONObject().put("name", "read").put("arguments", """{"path":"/memory/x.md"}"""))
+                            )
+                        )
+                )
+                .put(JSONObject().put("role", "tool").put("tool_call_id", "tc_empty").put("content", ""))
+                .put(JSONObject().put("role", "user").put("content", "   "))
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_ANTHROPIC,
+                    apiKey = "k",
+                    model = "claude-sonnet-4-20250514",
+                    sessionId = "ses_ant_1",
+                    baseUrlOverride = baseUrl,
+                    promptCaching = true,
+                    stream = false,
+                ),
+                multiTurn,
+                sampleTools(),
+            )
+            val msgs = seenBody.get().getJSONArray("messages")
+            // Last user message has empty tool_result + whitespace text -> must skip both and place breakpoint on first user message
+            val lastUserBlocks = msgs.getJSONObject(msgs.length() - 1).getJSONArray("content")
+            for (k in 0 until lastUserBlocks.length()) {
+                assertTrue("Empty tool_result or blank text must never receive cache_control", !lastUserBlocks.getJSONObject(k).has("cache_control"))
+            }
+            val firstUserBlocks = msgs.getJSONObject(0).getJSONArray("content")
+            assertEquals("ephemeral", firstUserBlocks.getJSONObject(0).optJSONObject("cache_control")?.optString("type"))
+        }
+
+        // 4. OpenCode Zen / OpenAI Responses API: sends prompt_cache_key clamped to OpenAI's 64-char max
+        val okResponsesResp = """{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":100,"output_tokens":2}}"""
+        val longSessionId = "ses_" + "a".repeat(100)
+        withMockServer(
+            handler = { _, _, _, body ->
+                seenBody.set(JSONObject(body))
+                MockHttpResponse(200, "application/json", okResponsesResp)
+            }
+        ) { baseUrl ->
+            val client = ProviderClient()
+            client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENCODE_ZEN,
+                    apiKey = "k",
+                    model = "muse-ember-1.1",
+                    sessionId = longSessionId,
+                    baseUrlOverride = baseUrl,
+                    protocolOverride = "responses",
+                    promptCaching = true,
+                    stream = false,
+                ),
+                sampleMessages(),
+                sampleTools(),
+            )
+            val key = seenBody.get().optString("prompt_cache_key")
+            assertEquals(64, key.length)
+            assertEquals(longSessionId.take(64), key)
+        }
+    }
 }
