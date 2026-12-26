@@ -68,7 +68,6 @@ class TextInputHelperTest {
 
     @Test
     fun didSetTextApplyDetectsSilentComposeWebViewNoOpsAndAcceptsFormattedText() {
-        // Silent no-op: field stayed at hint/empty despite ACTION_SET_TEXT returning true
         assertFalse(
             TextInputHelper.didSetTextApply(
                 beforeText = "Type here",
@@ -80,7 +79,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // Silent no-op: existing text stayed unchanged when appending
         assertFalse(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -92,7 +90,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // Exact match succeeds
         assertTrue(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -104,7 +101,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // App auto-formats phone number ("4155551234" -> "(415) 555-1234") -> accepted!
         assertTrue(
             TextInputHelper.didSetTextApply(
                 beforeText = "",
@@ -116,7 +112,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // Already equal before clear=true -> accepted (not a failure)
         assertTrue(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -128,7 +123,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // Password fields cannot be read back -> trusted
         assertTrue(
             TextInputHelper.didSetTextApply(
                 beforeText = "••••",
@@ -140,7 +134,6 @@ class TextInputHelperTest {
                 isPassword = true,
             ),
         )
-        // Whitespace-append silent no-op ("dark" + " " stayed "dark") -> rejected
         assertFalse(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -152,7 +145,6 @@ class TextInputHelperTest {
                 isPassword = false,
             ),
         )
-        // Clear to empty succeeds even when widget re-displays hintText without isShowingHintText
         assertTrue(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -165,7 +157,6 @@ class TextInputHelperTest {
                 hintText = "Search settings",
             ),
         )
-        // Clear to empty silent no-op ("dark" stayed "dark") -> rejected
         assertFalse(
             TextInputHelper.didSetTextApply(
                 beforeText = "dark",
@@ -178,7 +169,6 @@ class TextInputHelperTest {
                 hintText = "Search settings",
             ),
         )
-        // effectiveTextLength returns 0 when text equals hintText
         assertEquals(0, TextInputHelper.effectiveTextLength("Search settings", "Search settings", false))
         assertEquals(4, TextInputHelper.effectiveTextLength("dark", "Search settings", false))
     }

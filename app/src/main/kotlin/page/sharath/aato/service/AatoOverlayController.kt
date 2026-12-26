@@ -89,7 +89,7 @@ import kotlin.math.sqrt
  * action telemetry (`ActionTelemetryOverlay`).
  *
  * Strictly hidden while inside Aato's own `MainActivity` and synchronously detached via an atomic
- * reference-counted suspend guard during every `screenshot` / `tap` / `swipe` so
+ * reference-counted suspend guard during `tap`, `swipe`, and display-fallback `screenshot` so
  * banking apps never see `FLAG_WINDOW_IS_OBSCURED`:
  * 1. **Architectural Geometric Orb**: zero-allocation obsidian disc with Aato's open 255° orbital
  *    arc, auto-tucking idle edge handle, velocity-aware spring snap, and magnetic dismiss zone.
@@ -664,10 +664,6 @@ class AatoOverlayController(
         }
     }
 
-    /**
-     * Synchronously detaches ALL overlay windows (including telemetry) via an atomic suspend depth
-     * counter so `screenshot`, `tap`, and `swipe` are 100% unobscured.
-     */
     fun <T> withOverlaySuspended(settleMs: Long = 40L, block: () -> T): T {
         suspendDepth.incrementAndGet()
         val hadTelemetry = telemetryOverlay.isAttached

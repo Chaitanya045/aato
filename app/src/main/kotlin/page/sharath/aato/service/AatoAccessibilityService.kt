@@ -31,6 +31,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +44,7 @@ import page.sharath.aato.core.ScreenTreePruner
 import page.sharath.aato.core.StructuralUiSettle
 import page.sharath.aato.core.SurfaceDriver
 import page.sharath.aato.core.TextInputHelper
+import page.sharath.aato.core.WindowScreenshotPlanner
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -51,12 +53,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 /**
  * Tier 1 on-device Android OS observation & control service.
  *
  * Hardened against real-world banking, super-app, Flutter, React Native, and WebView failure modes:
- * - Suspends overlay windows around every screenshot/tap/swipe (zero `FLAG_WINDOW_IS_OBSCURED` rejections)
+ * - Suspends overlay windows around tap/swipe gestures and display-fallback screenshots (zero `FLAG_WINDOW_IS_OBSCURED` rejections)
  * - Uses `WindowManager.maximumWindowMetrics.bounds` for exact full-screen dimensions
  * - Unified `0..1000` normalized coordinate mapping for vision taps/swipes
  * - Container-aware smart scrolling (finds actual scrollable feed/carousel/WebView, avoids sticky footers)
@@ -65,6 +68,7 @@ import java.util.concurrent.atomic.AtomicReference
 class AatoAccessibilityService : AccessibilityService() {
     private val ui = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor()
+    private val screenshotExecutor = Executors.newFixedThreadPool(4)
 
     private val refBounds = ConcurrentHashMap<String, SurfaceDriver.Bounds>()
     private val refLabels = ConcurrentHashMap<String, String>()
@@ -88,7 +92,14 @@ class AatoAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastScreenshotAtMs: Long = 0L
 
-    private val pendingClipboardCleanup = AtomicReference<Runnable?>(null)
+    private val lastWindowScreenshotAtMs = ConcurrentHashMap<Int, Long>()
+
+    private data class PendingClipboardRestore(
+        val runnable: Runnable,
+        val originalClip: ClipData?,
+    )
+
+    private val pendingClipboardCleanup = AtomicReference<PendingClipboardRestore?>(null)
 
     @Volatile
     var automationProfileActive: Boolean = false
@@ -270,10 +281,12 @@ class AatoAccessibilityService : AccessibilityService() {
             lockReceiverRegistered = false
         }
         if (::overlay.isInitialized) runCatching { overlay.destroy() }
-        pendingClipboardCleanup.getAndSet(null)?.let { ui.removeCallbacks(it) }
+        pendingClipboardCleanup.getAndSet(null)?.let { ui.removeCallbacks(it.runnable) }
         clearCachedNodes()
         appLabelCache.clear()
         runCatching { executor.shutdownNow() }
+        runCatching { screenshotExecutor.shutdownNow() }
+        lastWindowScreenshotAtMs.clear()
         if (instance === this) instance = null
         _connected.value = false
         AatoControlManager.onServiceDisconnected(this)
@@ -700,15 +713,26 @@ class AatoAccessibilityService : AccessibilityService() {
             )
         }
 
-        // Refresh refs BEFORE hiding overlays (captureSnapshotInternal already skips TYPE_ACCESSIBILITY_OVERLAY)
         val snapForSom = runCatching { captureSnapshotInternal(policy, includeAll = false) }.getOrNull()
 
-        // Android 12+ (API 31+) allows takeScreenshot() every 333ms; enforce 360ms outside overlay suspension.
-        val gap = System.currentTimeMillis() - lastScreenshotAtMs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val windowComposite = tryCaptureWindowCompositeApi34(
+                state = state,
+                snapForSom = snapForSom,
+                scratchDir = scratchDir,
+                maxWidth = maxWidth,
+                quality = quality,
+            )
+            if (windowComposite != null) return windowComposite
+        }
+
+        val tFallbackStart = System.currentTimeMillis()
+        val gap = tFallbackStart - lastScreenshotAtMs
         if (gap in 0 until 360L) {
             runCatching { Thread.sleep(360L - gap) }
         }
 
+        val tCapStart = System.currentTimeMillis()
         var rawAttempt = overlay.withOverlaySuspended(settleMs = 45L) {
             captureRawBitmapOnce()
         }
@@ -718,6 +742,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 captureRawBitmapOnce()
             }
         }
+        val tCapDone = System.currentTimeMillis()
         val sw = rawAttempt.bitmap ?: return rawAttempt.errorResult ?: SurfaceDriver.ScreenshotData(
             mimeType = "image/jpeg",
             base64 = "",
@@ -726,7 +751,335 @@ class AatoAccessibilityService : AccessibilityService() {
             isFlagSecureBlack = false,
             error = "Screenshot failed: missing bitmap",
         )
-        return processCapturedBitmap(sw, state, snapForSom, scratchDir, maxWidth, quality)
+        val out = processCapturedBitmap(
+            sourceBmp = sw,
+            state = state,
+            snapForSom = snapForSom,
+            scratchDir = scratchDir,
+            maxWidth = maxWidth,
+            quality = quality,
+            origW = sw.width.coerceAtLeast(1),
+            origH = sw.height.coerceAtLeast(1),
+            alreadyScaled = false,
+            checkCenterBlackHeuristic = true,
+        )
+        val tEnd = System.currentTimeMillis()
+        Log.d(
+            "AatoShot",
+            "mode=display_fallback waitMs=${tCapStart - tFallbackStart} capMs=${tCapDone - tCapStart} procMs=${tEnd - tCapDone} totalMs=${tEnd - tFallbackStart} err=${out.error.orEmpty()}",
+        )
+        return out
+    }
+
+    private sealed class WindowCaptureOutcome {
+        data class Captured(val spec: WindowScreenshotPlanner.WindowSpec, val bitmap: Bitmap) : WindowCaptureOutcome()
+        data class SecureBlocked(val spec: WindowScreenshotPlanner.WindowSpec) : WindowCaptureOutcome()
+        data class Failed(val spec: WindowScreenshotPlanner.WindowSpec, val errorCode: Int) : WindowCaptureOutcome()
+    }
+
+    private fun mapWindowType(type: Int): WindowScreenshotPlanner.WindowType = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> WindowScreenshotPlanner.WindowType.APPLICATION
+        AccessibilityWindowInfo.TYPE_SYSTEM -> WindowScreenshotPlanner.WindowType.SYSTEM
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowScreenshotPlanner.WindowType.INPUT_METHOD
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> WindowScreenshotPlanner.WindowType.ACCESSIBILITY_OVERLAY
+        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowScreenshotPlanner.WindowType.SPLIT_SCREEN_DIVIDER
+        else -> WindowScreenshotPlanner.WindowType.OTHER
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun captureWindowBatchApi34(
+        specs: List<WindowScreenshotPlanner.WindowSpec>,
+        indices: List<Int>,
+        outcomes: AtomicReferenceArray<WindowCaptureOutcome?>,
+    ): Boolean {
+        val latch = CountDownLatch(indices.size)
+        val timedOut = AtomicBoolean(false)
+        for (idx in indices) {
+            val spec = specs[idx]
+            try {
+                takeScreenshotOfWindow(
+                    spec.id,
+                    screenshotExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            try {
+                                result.hardwareBuffer.use { hb ->
+                                    val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                                    if (hw == null) {
+                                        outcomes.set(idx, WindowCaptureOutcome.Failed(spec, -1))
+                                        return
+                                    }
+                                    val sw = try {
+                                        hw.copy(Bitmap.Config.ARGB_8888, false)
+                                    } finally {
+                                        if (!hw.isRecycled) hw.recycle()
+                                    }
+                                    if (sw == null) {
+                                        outcomes.set(idx, WindowCaptureOutcome.Failed(spec, -1))
+                                        return
+                                    }
+                                    outcomes.set(idx, WindowCaptureOutcome.Captured(spec, sw))
+                                    if (timedOut.get()) {
+                                        val late = outcomes.getAndSet(idx, null)
+                                        if (late is WindowCaptureOutcome.Captured && !late.bitmap.isRecycled) {
+                                            late.bitmap.recycle()
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                outcomes.set(idx, WindowCaptureOutcome.Failed(spec, -1))
+                            } finally {
+                                lastWindowScreenshotAtMs[spec.id] = System.currentTimeMillis()
+                                latch.countDown()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            lastWindowScreenshotAtMs[spec.id] = System.currentTimeMillis()
+                            outcomes.set(
+                                idx,
+                                if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                                    WindowCaptureOutcome.SecureBlocked(spec)
+                                } else {
+                                    WindowCaptureOutcome.Failed(spec, errorCode)
+                                },
+                            )
+                            latch.countDown()
+                        }
+                    },
+                )
+            } catch (_: Throwable) {
+                outcomes.set(idx, WindowCaptureOutcome.Failed(spec, -1))
+                latch.countDown()
+            }
+        }
+        val completed = latch.await(3, TimeUnit.SECONDS)
+        if (!completed) {
+            timedOut.set(true)
+            return false
+        }
+        return true
+    }
+
+    private fun recycleWindowOutcomes(outcomes: AtomicReferenceArray<WindowCaptureOutcome?>) {
+        for (i in 0 until outcomes.length()) {
+            val item = outcomes.getAndSet(i, null)
+            if (item is WindowCaptureOutcome.Captured && !item.bitmap.isRecycled) {
+                item.bitmap.recycle()
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun tryCaptureWindowCompositeApi34(
+        state: SurfaceDriver.SurfaceState,
+        snapForSom: SurfaceDriver.Snapshot?,
+        scratchDir: File,
+        maxWidth: Int,
+        quality: Int,
+    ): SurfaceDriver.ScreenshotData? {
+        val tStart = System.currentTimeMillis()
+        val (displayW, displayH) = screenSize()
+        val rawWindows = runCatching { windows }.getOrNull() ?: return null
+        val specs = ArrayList<WindowScreenshotPlanner.WindowSpec>(rawWindows.size)
+        val rect = Rect()
+        for (win in rawWindows) {
+            runCatching {
+                win.getBoundsInScreen(rect)
+                val pkg = runCatching { win.root?.packageName?.toString().orEmpty() }.getOrDefault("")
+                specs.add(
+                    WindowScreenshotPlanner.WindowSpec(
+                        id = win.id,
+                        type = mapWindowType(win.type),
+                        layer = win.layer,
+                        displayId = win.displayId,
+                        bounds = WindowScreenshotPlanner.RectI(rect.left, rect.top, rect.right, rect.bottom),
+                        packageName = pkg,
+                    )
+                )
+            }
+        }
+
+        val plan = WindowScreenshotPlanner.plan(
+            windows = specs,
+            displayWidth = displayW,
+            displayHeight = displayH,
+            targetDisplayId = Display.DEFAULT_DISPLAY,
+            maxWidth = maxWidth,
+        )
+        val tPlan = System.currentTimeMillis()
+        if (plan is WindowScreenshotPlanner.ScreenshotPlan.FallbackToDisplay) {
+            Log.d(
+                "AatoShot",
+                "mode=display_fallback reason=${plan.reason} cov=${Math.round(plan.coverageRatio * 100)}% wins=${specs.size} planMs=${tPlan - tStart}",
+            )
+            return null
+        }
+        val compositePlan = plan as WindowScreenshotPlanner.ScreenshotPlan.UseWindowComposite
+
+        if (lastWindowScreenshotAtMs.size > 64) {
+            val cutoff = tPlan - 10_000L
+            lastWindowScreenshotAtMs.entries.removeIf { it.value < cutoff }
+        }
+        var maxWaitMs = 0L
+        for (spec in compositePlan.windows) {
+            val prev = lastWindowScreenshotAtMs[spec.id] ?: continue
+            val gap = tPlan - prev
+            if (gap in 0 until 350L) {
+                val need = 350L - gap
+                if (need > maxWaitMs) maxWaitMs = need
+            }
+        }
+        if (maxWaitMs > 0L) {
+            runCatching { Thread.sleep(maxWaitMs) }
+        }
+        val tCapStart = System.currentTimeMillis()
+
+        val outcomes = AtomicReferenceArray<WindowCaptureOutcome?>(compositePlan.windows.size)
+        val allIndices = compositePlan.windows.indices.toList()
+        if (!captureWindowBatchApi34(compositePlan.windows, allIndices, outcomes)) {
+            recycleWindowOutcomes(outcomes)
+            Log.d("AatoShot", "mode=display_fallback reason=window_timeout wins=${compositePlan.windows.size}")
+            return null
+        }
+
+        var hasSecure = false
+        for (i in 0 until outcomes.length()) {
+            if (outcomes.get(i) is WindowCaptureOutcome.SecureBlocked) {
+                hasSecure = true
+                break
+            }
+        }
+        if (!hasSecure) {
+            val retryIndices = ArrayList<Int>()
+            for (i in 0 until outcomes.length()) {
+                val item = outcomes.get(i)
+                if (item is WindowCaptureOutcome.Failed && item.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                    retryIndices.add(i)
+                }
+            }
+            if (retryIndices.isNotEmpty()) {
+                runCatching { Thread.sleep(380L) }
+                if (!captureWindowBatchApi34(compositePlan.windows, retryIndices, outcomes)) {
+                    recycleWindowOutcomes(outcomes)
+                    Log.d("AatoShot", "mode=display_fallback reason=window_retry_timeout wins=${compositePlan.windows.size}")
+                    return null
+                }
+            }
+        }
+        val tCapDone = System.currentTimeMillis()
+
+        var secureBlocked: WindowCaptureOutcome.SecureBlocked? = null
+        for (i in 0 until outcomes.length()) {
+            val item = outcomes.get(i)
+            if (item is WindowCaptureOutcome.SecureBlocked) {
+                secureBlocked = item
+                break
+            }
+        }
+        if (secureBlocked != null) {
+            recycleWindowOutcomes(outcomes)
+            val pkg = secureBlocked.spec.packageName.ifBlank { state.packageName }
+            Log.d(
+                "AatoShot",
+                "mode=window_composite secure_blocked=true pkg=$pkg waitMs=${tCapStart - tPlan} capMs=${tCapDone - tCapStart} totalMs=${tCapDone - tStart}",
+            )
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = true,
+                notice = "App window ($pkg) is protected by FLAG_SECURE. Use `phone snap`, `data` connectors, or call `ask`.",
+            )
+        }
+
+        val capturedRects = ArrayList<WindowScreenshotPlanner.RectI>(outcomes.length())
+        for (i in 0 until outcomes.length()) {
+            val item = outcomes.get(i)
+            val spec = compositePlan.windows[i]
+            if (item is WindowCaptureOutcome.Captured) {
+                capturedRects.add(spec.bounds)
+            } else if (!WindowScreenshotPlanner.isThinSystemBarChrome(spec, displayH)) {
+                val code = (item as? WindowCaptureOutcome.Failed)?.errorCode ?: -99
+                recycleWindowOutcomes(outcomes)
+                Log.d("AatoShot", "mode=display_fallback reason=required_window_failed type=${spec.type} code=$code")
+                return null
+            }
+        }
+
+        val displayRect = WindowScreenshotPlanner.RectI(0, 0, displayW, displayH)
+        val capturedArea = WindowScreenshotPlanner.computeUnionArea(capturedRects, displayRect)
+        val capturedCoverage = capturedArea.toDouble() / (displayW.toLong() * displayH.toLong()).toDouble()
+        if (capturedCoverage < WindowScreenshotPlanner.DEFAULT_MIN_COVERAGE_RATIO) {
+            recycleWindowOutcomes(outcomes)
+            Log.d(
+                "AatoShot",
+                "mode=display_fallback reason=captured_coverage_below_threshold cov=${Math.round(capturedCoverage * 100)}%",
+            )
+            return null
+        }
+
+        var composite: Bitmap? = null
+        try {
+            composite = Bitmap.createBitmap(
+                compositePlan.targetWidth,
+                compositePlan.targetHeight,
+                Bitmap.Config.ARGB_8888,
+            )
+            val canvas = Canvas(composite)
+            canvas.drawColor(Color.BLACK)
+            val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val dstRect = RectF()
+            for (i in 0 until outcomes.length()) {
+                val item = outcomes.getAndSet(i, null) as? WindowCaptureOutcome.Captured ?: continue
+                val bmp = item.bitmap
+                try {
+                    val placement = WindowScreenshotPlanner.computePlacement(
+                        window = item.spec,
+                        bufferWidth = bmp.width,
+                        bufferHeight = bmp.height,
+                        displayWidth = displayW,
+                        displayHeight = displayH,
+                    )
+                    val target = WindowScreenshotPlanner.mapToTargetRect(
+                        screenRect = placement,
+                        displayWidth = displayW,
+                        displayHeight = displayH,
+                        targetWidth = compositePlan.targetWidth,
+                        targetHeight = compositePlan.targetHeight,
+                    )
+                    dstRect.set(target.left, target.top, target.right, target.bottom)
+                    canvas.drawBitmap(bmp, null, dstRect, filterPaint)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+        } catch (t: Throwable) {
+            if (composite != null && !composite.isRecycled) composite.recycle()
+            recycleWindowOutcomes(outcomes)
+            Log.d("AatoShot", "mode=display_fallback reason=composite_error err=${t.javaClass.simpleName}")
+            return null
+        }
+        val tCompDone = System.currentTimeMillis()
+        val out = processCapturedBitmap(
+            sourceBmp = composite,
+            state = state,
+            snapForSom = snapForSom,
+            scratchDir = scratchDir,
+            maxWidth = maxWidth,
+            quality = quality,
+            origW = displayW,
+            origH = displayH,
+            alreadyScaled = true,
+            checkCenterBlackHeuristic = false,
+        )
+        val tEnd = System.currentTimeMillis()
+        Log.d(
+            "AatoShot",
+            "mode=window_composite wins=${capturedRects.size}/${compositePlan.windows.size} cov=${Math.round(capturedCoverage * 100)}% planMs=${tPlan - tStart} waitMs=${tCapStart - tPlan} capMs=${tCapDone - tCapStart} compMs=${tCompDone - tCapDone} procMs=${tEnd - tCompDone} totalMs=${tEnd - tStart}",
+        )
+        return out
     }
 
     private data class RawCaptureAttempt(
@@ -787,11 +1140,10 @@ class AatoAccessibilityService : AccessibilityService() {
                                 )
                                 return
                             }
-                            if (timedOut.get()) {
-                                sw.recycle()
-                                return
-                            }
                             resultRef.set(RawCaptureAttempt(bitmap = sw, errorResult = null, errorCode = 0))
+                            if (timedOut.get()) {
+                                resultRef.getAndSet(null)?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                            }
                         }
                     } catch (t: Throwable) {
                         resultRef.set(
@@ -848,6 +1200,18 @@ class AatoAccessibilityService : AccessibilityService() {
         if (!completed) {
             timedOut.set(true)
             resultRef.getAndSet(null)?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            return RawCaptureAttempt(
+                bitmap = null,
+                errorResult = SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = false,
+                    error = "Screenshot timed out",
+                ),
+                errorCode = -2,
+            )
         }
         return resultRef.get() ?: RawCaptureAttempt(
             bitmap = null,
@@ -864,46 +1228,53 @@ class AatoAccessibilityService : AccessibilityService() {
     }
 
     private fun processCapturedBitmap(
-        sw: Bitmap,
+        sourceBmp: Bitmap,
         state: SurfaceDriver.SurfaceState,
         snapForSom: SurfaceDriver.Snapshot?,
         scratchDir: File,
         maxWidth: Int,
         quality: Int,
+        origW: Int = sourceBmp.width.coerceAtLeast(1),
+        origH: Int = sourceBmp.height.coerceAtLeast(1),
+        alreadyScaled: Boolean = false,
+        checkCenterBlackHeuristic: Boolean = true,
     ): SurfaceDriver.ScreenshotData {
         var mutableBmp: Bitmap? = null
         try {
-            val nonBlackRatio = sampleCenterNonBlackRatio(sw)
-            if (nonBlackRatio < 0.03) {
-                return SurfaceDriver.ScreenshotData(
-                    mimeType = "image/jpeg",
-                    base64 = "",
-                    width = 0,
-                    height = 0,
-                    isFlagSecureBlack = true,
-                    notice = "App window (${state.packageName}) is protected by FLAG_SECURE (black screenshot). Use `phone snap`, `data` connectors, or call `ask`.",
-                )
+            if (checkCenterBlackHeuristic) {
+                val nonBlackRatio = sampleCenterNonBlackRatio(sourceBmp)
+                if (nonBlackRatio < 0.03) {
+                    return SurfaceDriver.ScreenshotData(
+                        mimeType = "image/jpeg",
+                        base64 = "",
+                        width = 0,
+                        height = 0,
+                        isFlagSecureBlack = true,
+                        notice = "App window (${state.packageName}) is protected by FLAG_SECURE (black screenshot). Use `phone snap`, `data` connectors, or call `ask`.",
+                    )
+                }
             }
 
-            val origW = sw.width.coerceAtLeast(1)
-            val origH = sw.height.coerceAtLeast(1)
-            val targetW = if (origW > maxWidth) maxWidth else origW
-            val targetH = if (origW > maxWidth) {
-                Math.round(origH * (maxWidth.toFloat() / origW.toFloat())).coerceAtLeast(1)
+            mutableBmp = if (alreadyScaled) {
+                sourceBmp
             } else {
-                origH
+                val targetW = if (origW > maxWidth) maxWidth else origW
+                val targetH = if (origW > maxWidth) {
+                    Math.round(origH * (maxWidth.toFloat() / origW.toFloat())).coerceAtLeast(1)
+                } else {
+                    origH
+                }
+                val scaled = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                Canvas(scaled).drawBitmap(
+                    sourceBmp,
+                    null,
+                    Rect(0, 0, targetW, targetH),
+                    Paint(Paint.FILTER_BITMAP_FLAG),
+                )
+                sourceBmp.recycle()
+                scaled
             }
-            // Scale directly into a single mutable ARGB_8888 bitmap (avoids extra scaled.copy allocation)
-            mutableBmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            Canvas(mutableBmp).drawBitmap(
-                sw,
-                null,
-                Rect(0, 0, targetW, targetH),
-                Paint(Paint.FILTER_BITMAP_FLAG),
-            )
-            sw.recycle()
 
-            // Save clean raw screenshot to scratch so artifact thumbnails load immediately, then prune old files async
             scratchDir.mkdirs()
             val shotFile = File(scratchDir, "shot-${System.currentTimeMillis()}.jpg")
             runCatching {
@@ -950,7 +1321,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 error = "Screenshot failed: ${t.message ?: t.javaClass.simpleName}",
             )
         } finally {
-            if (!sw.isRecycled) sw.recycle()
+            if (!sourceBmp.isRecycled) sourceBmp.recycle()
             if (mutableBmp != null && !mutableBmp.isRecycled) mutableBmp.recycle()
         }
     }
@@ -1437,16 +1808,18 @@ class AatoAccessibilityService : AccessibilityService() {
                     targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
                 }
 
-                // Cancel any pending cleanup from a prior back-to-back paste before writing clipboard
-                pendingClipboardCleanup.getAndSet(null)?.let { ui.removeCallbacks(it) }
+                val priorPending = pendingClipboardCleanup.getAndSet(null)
+                priorPending?.let { ui.removeCallbacks(it.runnable) }
 
-                val priorRef = AtomicReference<ClipData?>(null)
+                val priorRef = AtomicReference<ClipData?>(priorPending?.originalClip)
                 val clipSetOk = AtomicBoolean(false)
                 val clipSetLatch = CountDownLatch(1)
                 ui.post {
                     runCatching {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        priorRef.set(cm.primaryClip)
+                        if (priorPending == null) {
+                            priorRef.set(cm.primaryClip)
+                        }
                         val clip = ClipData.newPlainText("aato", text).apply {
                             if (Build.VERSION.SDK_INT >= 33) {
                                 description.extras = PersistableBundle().apply {
@@ -1465,21 +1838,20 @@ class AatoAccessibilityService : AccessibilityService() {
                     ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
 
                     val prior = priorRef.get()
-                    val cleanup = object : Runnable {
-                        override fun run() {
-                            pendingClipboardCleanup.compareAndSet(this, null)
-                            runCatching {
-                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                if (prior != null) {
-                                    cm.setPrimaryClip(prior)
-                                } else {
-                                    // setPrimaryClip already replaced the clip with Aato's text; clear it so typed text does not linger.
-                                    cm.clearPrimaryClip()
-                                }
+                    lateinit var entry: PendingClipboardRestore
+                    val cleanup = Runnable {
+                        pendingClipboardCleanup.compareAndSet(entry, null)
+                        runCatching {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            if (prior != null) {
+                                cm.setPrimaryClip(prior)
+                            } else {
+                                cm.clearPrimaryClip()
                             }
                         }
                     }
-                    pendingClipboardCleanup.getAndSet(cleanup)?.let { ui.removeCallbacks(it) }
+                    entry = PendingClipboardRestore(cleanup, prior)
+                    pendingClipboardCleanup.getAndSet(entry)?.let { ui.removeCallbacks(it.runnable) }
                     ui.postDelayed(cleanup, 450L)
                 }
             }
