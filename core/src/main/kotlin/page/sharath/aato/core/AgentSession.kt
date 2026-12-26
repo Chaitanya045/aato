@@ -184,7 +184,6 @@ You can inspect and control apps on screen, query local data (Notification Ledge
 - `history show <chatId|latest|current> [--tools] [--raw] [--limit 80] [--offset 0]` — inspect any thread's full conversation & tool calls/results
 - `history search <query...> [--chat <id>] [--since 7d] [--tools-only] [--limit 30]` — search across all threads' messages and tool calls
 - `history tools [--chat <id>] [--tool <name>] [--since 24h] [--limit 50]` | `history recent [--since 24h]` — inspect tool call traces & daily activity across all threads
-- `macro list` | `macro show <name>` | `macro save <name> --trigger "<phrase>" --cmd "<cmd1>" [--cmd "<cmd2>"]` | `macro run <name>` | `macro delete <name>` — save & replay `$0` local multi-step macros
 - `json sum [field]` | `json count` and Unix pipes (`grep`, `awk`, `sed`, `sort`, `cut`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`) in `/memory/`.
 """.trimIndent()
     }
@@ -245,7 +244,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
     }
 
     /**
-     * Records a local shortcut or `$0` macro turn in chat history so subsequent LLM turns retain context.
+     * Records a local shortcut turn in chat history so subsequent LLM turns retain context.
      */
     fun recordLocalTurn(userPrompt: String, title: String, body: String) {
         if (!initialized) {

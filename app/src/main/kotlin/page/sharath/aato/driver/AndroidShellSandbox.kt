@@ -7,7 +7,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import page.sharath.aato.AatoApp
 import page.sharath.aato.core.ChatHistoryCli
-import page.sharath.aato.core.MacroCli
 import page.sharath.aato.core.MidChainGuard
 import page.sharath.aato.core.PhoneCli
 import page.sharath.aato.core.SandboxExecutor
@@ -171,7 +170,6 @@ class AndroidShellSandbox(
                 "phone" -> PhoneCli.dispatchPhone(driver, args)
                 "data" -> PhoneCli.dispatchData(driver, args)
                 "history" -> dispatchHistory(args)
-                "macro" -> dispatchMacro(args)
                 "json" -> PhoneCli.dispatchJson(args, stdin)
                 else -> SandboxExecutor.ExecResult("", "Unknown tool: $tool\n", 1)
             }
@@ -242,7 +240,6 @@ _aato_ipc() {
 phone() { _aato_ipc phone "${d}@"; }
 data() { _aato_ipc data "${d}@"; }
 history() { _aato_ipc history "${d}@"; }
-macro() { _aato_ipc macro "${d}@"; }
 json() { _aato_ipc json "${d}@"; }
 """.trimIndent()
     }
@@ -257,7 +254,7 @@ json() { _aato_ipc json "${d}@"; }
         if (parts.isEmpty()) return null
 
         val parsed = parts.map { tokenizeSimple(it) }
-        if (parsed.any { it.isEmpty() || (it[0] != "phone" && it[0] != "data" && it[0] != "history" && it[0] != "macro") }) return null
+        if (parsed.any { it.isEmpty() || (it[0] != "phone" && it[0] != "data" && it[0] != "history") }) return null
 
         val outBuf = StringBuilder()
         val errBuf = StringBuilder()
@@ -273,7 +270,6 @@ json() { _aato_ipc json "${d}@"; }
             val res = when (tokens[0]) {
                 "phone" -> PhoneCli.dispatchPhone(driver, tokens.drop(1))
                 "history" -> dispatchHistory(tokens.drop(1))
-                "macro" -> dispatchMacro(tokens.drop(1))
                 else -> PhoneCli.dispatchData(driver, tokens.drop(1))
             }
             if (res.stdout.isNotEmpty()) outBuf.append(res.stdout)
@@ -329,9 +325,6 @@ json() { _aato_ipc json "${d}@"; }
         }.getOrNull()
         return ChatHistoryCli.dispatch(chatsDir, args, currentChatId = currentId)
     }
-
-    private fun dispatchMacro(args: List<String>): SandboxExecutor.ExecResult =
-        MacroCli.dispatch(AatoApp.instance.macros, this, args)
 
     private fun splitByLogicalAnd(cmd: String): List<String>? {
         val parts = mutableListOf<String>()

@@ -313,13 +313,6 @@ class MemoryStore(rootDir: Path) {
                 sb.append('\n')
             }
         }
-        val macrosFile = root.resolve("macros.json").toFile()
-        if (macrosFile.isFile) {
-            val macroSummary = runCatching { MacroStore(macrosFile).buildIndexSummary() }.getOrDefault("")
-            if (macroSummary.isNotEmpty()) {
-                sb.append("\n\n").append(macroSummary)
-            }
-        }
         return sb.toString().trim()
     }
 

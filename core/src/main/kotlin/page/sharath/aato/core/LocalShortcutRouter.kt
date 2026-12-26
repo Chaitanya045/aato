@@ -8,8 +8,8 @@ import java.util.Locale
  * Pure-JVM deterministic local shortcut router (`<20ms`, `$0` LLM cost).
  *
  * Intercepts everyday single-step phone commands ("scroll down", "go back", "go home",
- * "open Display settings", verified app deep links, visible taps/toggles, typing) and
- * saved local macros before any cloud LLM call is attempted.
+ * "open Display settings", verified app deep links, visible taps/toggles, typing)
+ * before any cloud LLM call is attempted.
  */
 class LocalShortcutRouter {
     @Volatile
@@ -25,8 +25,6 @@ class LocalShortcutRouter {
         data class TapVisible(val query: String) : LocalAction()
         data class ToggleVisible(val query: String, val desiredState: Boolean?) : LocalAction()
         data class TypeText(val text: String, val submit: Boolean = false) : LocalAction()
-        data class RunMacro(val macro: SavedMacro, val slots: Map<String, String> = emptyMap()) : LocalAction()
-        data class MacroCommand(val args: List<String>) : LocalAction()
     }
 
     data class ShortcutMatch(
@@ -47,6 +45,8 @@ class LocalShortcutRouter {
     )
 
     companion object {
+        private val MULTI_SPACE = Regex("\\s+")
+        private val TRAILING_PUNCT = Regex("[.!?]+$")
         private val INVISIBLE_CHARS = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF]")
         private val COMMA_VERB_REGEX = Regex(",\\s*(open|launch|tap|click|press|scroll|swipe|type|search|find|send|turn|toggle|go|wait)\\b")
         private val DOMAIN_REGEX = Regex("^(?:www\\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z]{2,})(?:/[^\\s]*)?$", RegexOption.IGNORE_CASE)
@@ -145,65 +145,53 @@ class LocalShortcutRouter {
         private fun urlEncode(value: String): String =
             URLEncoder.encode(value.trim(), StandardCharsets.UTF_8.name())
 
-        private fun tokenizeShellArgs(cmd: String): List<String> {
-            val out = mutableListOf<String>()
-            val cur = StringBuilder()
-            var quote: Char? = null
-            for (ch in cmd) {
-                when {
-                    quote != null -> if (ch == quote) quote = null else cur.append(ch)
-                    ch == '\'' || ch == '"' -> quote = ch
-                    ch.isWhitespace() -> if (cur.isNotEmpty()) {
-                        out.add(cur.toString())
-                        cur.clear()
-                    }
-                    else -> cur.append(ch)
-                }
+        fun cleanPromptCasePreserving(raw: String): String {
+            var s = raw.trim().replace(MULTI_SPACE, " ")
+            s = s.replace(TRAILING_PUNCT, "").trim()
+            if (s.lowercase(Locale.ROOT).endsWith(" please")) {
+                s = s.substring(0, s.length - " please".length).trim()
             }
-            if (cur.isNotEmpty()) out.add(cur.toString())
-            return out
+            return s
+        }
+
+        fun isDriverFailureOutput(stdout: String): Boolean {
+            val s = stdout.trim()
+            if (s.isEmpty()) return false
+            val lower = s.lowercase(Locale.ROOT)
+            return lower.startsWith("blocked:") ||
+                lower.startsWith("error:") ||
+                lower.startsWith("failed") ||
+                lower.startsWith("unsupported:") ||
+                lower.startsWith("tap failed") ||
+                lower.startsWith("click failed") ||
+                lower.startsWith("swipe cancelled") ||
+                lower.startsWith("text not found") ||
+                (lower.startsWith("text \"") && lower.contains("not found")) ||
+                lower.startsWith("app not found:") ||
+                lower.startsWith("no launcher activity") ||
+                lower.startsWith("no focused") ||
+                lower.startsWith("wait timed out") ||
+                lower.startsWith("wait cancelled") ||
+                lower.startsWith("unknown key") ||
+                lower.startsWith("device is locked")
         }
     }
 
-    fun route(prompt: String, macroStore: MacroStore? = null): ShortcutMatch? {
+    fun route(prompt: String): ShortcutMatch? {
         val rawTrimmed = prompt.trim()
         if (rawTrimmed.isEmpty() || rawTrimmed.contains('\n')) return null
 
-        // Direct CLI macro management (`macro list`, `macro save ...`, `macro run ...`, `macro delete ...`).
-        if (rawTrimmed.lowercase(Locale.ROOT).startsWith("macro ")) {
-            val tokens = tokenizeShellArgs(rawTrimmed)
-            if (tokens.size >= 2 && tokens[0].equals("macro", ignoreCase = true)) {
-                return ShortcutMatch(
-                    action = LocalAction.MacroCommand(tokens.drop(1)),
-                    routeLabel = "macro_cli",
-                    summaryTitle = "Macro ${tokens[1].lowercase(Locale.ROOT)}",
-                )
-            }
-        }
-
-        // 1. Saved macros run first so user-defined multi-step phrases replay locally at $0.
-        if (macroStore != null) {
-            val macroMatch = macroStore.matchPrompt(rawTrimmed)
-            if (macroMatch != null) {
-                return ShortcutMatch(
-                    action = LocalAction.RunMacro(macroMatch.macro, macroMatch.slots),
-                    routeLabel = "macro:${macroMatch.macro.id}",
-                    summaryTitle = "Ran macro: ${macroMatch.macro.name}",
-                )
-            }
-        }
-
-        // 2. Typing runs before compound-conjunction bailout so "type hello and world" works.
+        // 1. Typing runs before compound-conjunction bailout so "type hello and world" works.
         routeType(rawTrimmed)?.let { return it }
 
-        val rawClean = MacroStore.cleanPromptCasePreserving(rawTrimmed)
+        val rawClean = cleanPromptCasePreserving(rawTrimmed)
         val cleaned = rawClean.lowercase(Locale.ROOT)
         if (cleaned.isEmpty()) return null
 
-        // 3. Bail out to LLM on questions or multi-step compound prompts.
+        // 2. Bail out to LLM on questions or multi-step compound prompts.
         if (isCompoundOrComplex(cleaned)) return null
 
-        // 4. Built-in navigation shortcuts.
+        // 3. Built-in navigation shortcuts.
         if (cleaned in BACK_COMMANDS) {
             return ShortcutMatch(LocalAction.PressKey("back"), "nav:back", "Went back")
         }
@@ -217,13 +205,13 @@ class LocalShortcutRouter {
             return ShortcutMatch(LocalAction.PressKey("notifications"), "nav:notifications", "Opened notifications")
         }
 
-        // 5. Scroll & swipe shortcuts.
+        // 4. Scroll & swipe shortcuts.
         routeScrollOrSwipe(cleaned)?.let { return it }
 
-        // 6. Android Settings panels, verified deep links, and installed apps.
+        // 5. Android Settings panels, verified deep links, and installed apps.
         routeSettingsOrOpen(cleaned, rawClean)?.let { return it }
 
-        // 7. On-screen toggle & tap shortcuts.
+        // 6. On-screen toggle & tap shortcuts.
         routeToggle(cleaned)?.let { return it }
         routeTap(cleaned)?.let { return it }
 
@@ -233,74 +221,17 @@ class LocalShortcutRouter {
     fun tryExecute(
         prompt: String,
         driver: SurfaceDriver,
-        sandbox: SandboxExecutor,
-        macroStore: MacroStore? = null,
     ): ExecutionResult {
         val startNs = System.nanoTime()
-        val match = route(prompt, macroStore)
+        val match = route(prompt)
             ?: return ExecutionResult(matched = false, handled = false)
 
         val elapsedMs = { ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L) }
 
         return when (val action = match.action) {
-            is LocalAction.MacroCommand -> {
-                if (macroStore == null) {
-                    return ExecutionResult(matched = true, handled = false, fallbackReason = "MacroStore unavailable")
-                }
-                val res = MacroCli.dispatch(macroStore, sandbox, action.args)
-                val out = (res.stdout + res.stderr).trim()
-                ExecutionResult(
-                    matched = true,
-                    handled = true,
-                    routeLabel = match.routeLabel,
-                    title = if (res.exitCode == 0) match.summaryTitle else "Macro error",
-                    body = out.ifBlank { "Done." },
-                    commandsRun = listOf(prompt.trim()),
-                    durationMs = elapsedMs(),
-                )
-            }
-            is LocalAction.RunMacro -> {
-                val expanded = MacroStore.expandCommands(action.macro, action.slots)
-                val outputs = mutableListOf<String>()
-                val ran = mutableListOf<String>()
-                for ((idx, cmd) in expanded.withIndex()) {
-                    val res = sandbox.exec(cmd)
-                    ran.add(cmd)
-                    val trimmedOut = res.stdout.trim()
-                    if (trimmedOut.isNotEmpty()) outputs.add(trimmedOut)
-                    val driverFailed = MacroStore.isDriverFailureOutput(res.stdout)
-                    if (res.exitCode != 0 || driverFailed) {
-                        val detail = res.stderr.trim().ifBlank { trimmedOut.ifBlank { cmd } }
-                        val reason = "Macro '${action.macro.name}' step ${idx + 1}/${expanded.size} failed: $detail"
-                        return ExecutionResult(
-                            matched = true,
-                            handled = false,
-                            routeLabel = match.routeLabel,
-                            commandsRun = ran,
-                            durationMs = elapsedMs(),
-                            fallbackReason = reason,
-                        )
-                    }
-                }
-                macroStore?.recordRun(action.macro.id)
-                val summary = if (outputs.isNotEmpty()) {
-                    outputs.last().take(400)
-                } else {
-                    "Completed ${expanded.size} local step${if (expanded.size == 1) "" else "s"} with $0 LLM cost."
-                }
-                ExecutionResult(
-                    matched = true,
-                    handled = true,
-                    routeLabel = match.routeLabel,
-                    title = match.summaryTitle,
-                    body = summary,
-                    commandsRun = ran,
-                    durationMs = elapsedMs(),
-                )
-            }
             is LocalAction.PressKey -> {
                 val out = driver.pressKey(action.key)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -315,7 +246,7 @@ class LocalShortcutRouter {
             is LocalAction.Scroll -> {
                 val swipeDir = scrollToSwipeDirection(action.direction)
                 val out = driver.swipe(swipeDir, action.distanceRatio, action.durationMs)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -329,7 +260,7 @@ class LocalShortcutRouter {
             }
             is LocalAction.Swipe -> {
                 val out = driver.swipe(action.direction, action.distanceRatio, action.durationMs)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -343,7 +274,7 @@ class LocalShortcutRouter {
             }
             is LocalAction.OpenSettings -> {
                 val out = driver.openSettingsPanel(action.panel)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -366,7 +297,7 @@ class LocalShortcutRouter {
                     )
                 }
                 val out = driver.openIntent(action.uri, action.targetPackage)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -390,7 +321,7 @@ class LocalShortcutRouter {
                     )
                 }
                 val out = driver.openApp(apps.first().packageName)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -406,7 +337,7 @@ class LocalShortcutRouter {
             is LocalAction.TapVisible -> executeTapVisible(action, match, driver, elapsedMs)
             is LocalAction.TypeText -> {
                 val out = driver.typeInto("@focused", action.text, clear = false, submit = action.submit)
-                val ok = !MacroStore.isDriverFailureOutput(out)
+                val ok = !isDriverFailureOutput(out)
                 ExecutionResult(
                     matched = true,
                     handled = ok,
@@ -467,7 +398,7 @@ class LocalShortcutRouter {
             )
         }
         val out = driver.tapRef(tapTarget.ref)
-        val ok = !MacroStore.isDriverFailureOutput(out)
+        val ok = !isDriverFailureOutput(out)
         return ExecutionResult(
             matched = true,
             handled = ok,
@@ -516,7 +447,7 @@ class LocalShortcutRouter {
                 fallbackReason = "No visible element matching '${action.query}'",
             )
         val out = driver.tapRef(best.ref)
-        val ok = !MacroStore.isDriverFailureOutput(out)
+        val ok = !isDriverFailureOutput(out)
         return ExecutionResult(
             matched = true,
             handled = ok,

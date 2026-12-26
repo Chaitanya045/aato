@@ -476,7 +476,7 @@ class AatoAgentService : Service() {
         val chatBefore = app.chats.getChat(chatId)
         val wasPausedAsk = chatBefore?.pendingAsk == true
         val savedTargetPkg = chatBefore?.lastTargetPackage.orEmpty()
-        val canTryLocal = imgB64 == null && !wasPausedAsk && localRouter.route(prompt, app.macros) != null
+        val canTryLocal = imgB64 == null && !wasPausedAsk && localRouter.route(prompt) != null
 
         if (app.prefs.getApiKey().isBlank() && !canTryLocal) {
             app.chats.append(
@@ -531,7 +531,7 @@ class AatoAgentService : Service() {
                 if (canTryLocal) {
                     AatoAccessibilityService.instance?.setAutomationProfileActive(true)
                     val localRes = runCatching {
-                        localRouter.tryExecute(prompt, driver, sandbox, app.macros)
+                        localRouter.tryExecute(prompt, driver)
                     }.getOrElse { t ->
                         LocalShortcutRouter.ExecutionResult(
                             matched = true,
