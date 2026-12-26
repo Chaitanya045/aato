@@ -53,10 +53,19 @@ object PhoneCli {
         }
 
         val wantSnap = flags["snap"] == "true"
-        val preActionDigest = if (wantSnap) runCatching { driver.peekStructuralDigest() }.getOrNull() else null
-        fun withOptionalSnap(res: SandboxExecutor.ExecResult): SandboxExecutor.ExecResult {
+        val preActionDigest = if (wantSnap && sub != "wait") runCatching { driver.peekStructuralDigest() }.getOrNull() else null
+        fun withOptionalSnap(res: SandboxExecutor.ExecResult, skipSettle: Boolean = false): SandboxExecutor.ExecResult {
             if (!wantSnap || res.exitCode != 0) return res
-            driver.waitForUiSettle(actionKind = sub, beforeDigest = preActionDigest)
+            val baseTrimmed = res.stdout.trimStart()
+            if (baseTrimmed.startsWith("BLOCKED:") ||
+                baseTrimmed.startsWith("Failed to ") ||
+                baseTrimmed.startsWith("Wait cancelled")
+            ) {
+                return res
+            }
+            if (!skipSettle) {
+                driver.waitForUiSettle(actionKind = sub, beforeDigest = preActionDigest)
+            }
             val snapText = driver.snapshot(includeAll = false).toCompactText()
             val merged = buildString {
                 val base = res.stdout.trimEnd()
@@ -249,22 +258,22 @@ object PhoneCli {
                 }
                 "openurl" -> {
                     val url = pos.firstOrNull()
-                        ?: return SandboxExecutor.ExecResult("", "Usage: phone openurl <url>\n", 1)
-                    SandboxExecutor.ExecResult(driver.openUrl(url) + "\n")
+                        ?: return SandboxExecutor.ExecResult("", "Usage: phone openurl <url> [--snap]\n", 1)
+                    withOptionalSnap(SandboxExecutor.ExecResult(driver.openUrl(url) + "\n"))
                 }
                 "settings" -> {
                     val panel = pos.firstOrNull()?.lowercase(Locale.ROOT)
                         ?: return SandboxExecutor.ExecResult(
                             "",
-                            "Usage: phone settings <wifi|bt|battery|location|display|app|notif|sound|accessibility>\n",
+                            "Usage: phone settings <wifi|bt|battery|location|display|app|notif|sound|accessibility> [--snap]\n",
                             1,
                         )
-                    SandboxExecutor.ExecResult(driver.openSettingsPanel(panel) + "\n")
+                    withOptionalSnap(SandboxExecutor.ExecResult(driver.openSettingsPanel(panel) + "\n"))
                 }
                 "intent" -> {
                     val uri = pos.firstOrNull()
-                        ?: return SandboxExecutor.ExecResult("", "Usage: phone intent <uri> [--pkg <pkg>]\n", 1)
-                    SandboxExecutor.ExecResult(driver.openIntent(uri, packageName = flags["pkg"]) + "\n")
+                        ?: return SandboxExecutor.ExecResult("", "Usage: phone intent <uri> [--pkg <pkg>] [--snap]\n", 1)
+                    withOptionalSnap(SandboxExecutor.ExecResult(driver.openIntent(uri, packageName = flags["pkg"]) + "\n"))
                 }
                 "clipboard" -> {
                     val action = pos.firstOrNull()?.lowercase(Locale.ROOT) ?: "get"
@@ -302,7 +311,7 @@ object PhoneCli {
                 "wait" -> {
                     val ms = pos.firstOrNull()?.toLongOrNull() ?: flags["ms"]?.toLongOrNull()
                     val out = driver.waitFor(ms = ms, text = flags["text"], packageName = flags["app"])
-                    SandboxExecutor.ExecResult(out + "\n")
+                    withOptionalSnap(SandboxExecutor.ExecResult(out + "\n"), skipSettle = true)
                 }
                 else -> SandboxExecutor.ExecResult("", "Unknown phone subcommand: $sub\n", 1)
             }
