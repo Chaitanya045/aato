@@ -1,6 +1,13 @@
 package page.sharath.aato.core
 
 import com.sun.net.httpserver.HttpServer
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -9,11 +16,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.StringReader
 import java.net.ConnectException
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
@@ -22,6 +31,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
 import javax.net.ssl.SSLHandshakeException
 
 class ProviderClientUnitTest {
@@ -898,6 +908,480 @@ class ProviderClientUnitTest {
             )
             val orAsst = seenBody.get().getJSONArray("messages").getJSONObject(2)
             assertEquals("Hidden chain of thought", orAsst.optString("reasoning_content"))
+        }
+    }
+
+    @Test
+    fun reusesPooledConnectionAcrossConsecutiveRequests() {
+        val connectCount = AtomicInteger(0)
+        val okResp = """{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"""
+        val httpClient = ProviderClient.defaultHttpClient().newBuilder()
+            .eventListener(
+                object : EventListener() {
+                    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                        connectCount.incrementAndGet()
+                    }
+                }
+            )
+            .build()
+
+        try {
+            withMockServer(
+                handler = { _, _, _, _ -> MockHttpResponse(200, "application/json", okResp) }
+            ) { baseUrl ->
+                val client = ProviderClient(retryBaseDelayMs = 10L, httpClient = httpClient)
+                val cfg = ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENAI,
+                    apiKey = "k",
+                    model = "gpt-4o",
+                    sessionId = "ses_pool",
+                    baseUrlOverride = baseUrl,
+                    stream = false,
+                )
+                repeat(3) {
+                    val resp = client.chat(cfg, sampleMessages(), JSONArray())
+                    assertEquals("ok", resp.content)
+                }
+                assertEquals(1, connectCount.get())
+            }
+        } finally {
+            httpClient.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun cancelActiveAbortsInFlightSseStreamPromptlyWithoutRetrying() {
+        val serverAttempts = AtomicInteger(0)
+        val streamOpen = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        val ss = ServerSocket(0)
+        val port = ss.localPort
+        val serverThread = Thread {
+            try {
+                while (!ss.isClosed) {
+                    val sock = ss.accept()
+                    serverAttempts.incrementAndGet()
+                    try {
+                        val reader = BufferedReader(sock.getInputStream().reader(StandardCharsets.UTF_8))
+                        var line: String? = reader.readLine()
+                        var contentLen = 0
+                        while (line != null && line.isNotEmpty()) {
+                            if (line.lowercase().startsWith("content-length:")) {
+                                contentLen = line.substringAfter(":").trim().toInt()
+                            }
+                            line = reader.readLine()
+                        }
+                        if (contentLen > 0) {
+                            val buf = CharArray(contentLen)
+                            var read = 0
+                            while (read < contentLen) {
+                                val r = reader.read(buf, read, contentLen - read)
+                                if (r < 0) break
+                                read += r
+                            }
+                        }
+                        val out = sock.getOutputStream()
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        val keepAlive = ": keep-alive\n\n"
+                        out.write(hdr.toByteArray(StandardCharsets.UTF_8))
+                        out.write((Integer.toHexString(keepAlive.length) + "\r\n" + keepAlive + "\r\n").toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+                        streamOpen.countDown()
+                        releaseServer.await(5, TimeUnit.SECONDS)
+                        sock.close()
+                    } catch (_: Exception) {
+                        runCatching { sock.close() }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        val httpClient = ProviderClient.defaultHttpClient()
+        try {
+            val client = ProviderClient(retryBaseDelayMs = 10L, httpClient = httpClient)
+            val cfg = ProviderClient.RequestConfig(
+                provider = ProviderClient.PROVIDER_OPENAI,
+                apiKey = "k",
+                model = "gpt-4o",
+                sessionId = "ses_cancel",
+                baseUrlOverride = "http://127.0.0.1:$port",
+                protocolOverride = "chat-completions",
+                stream = true,
+            )
+            val canceller = Thread {
+                if (streamOpen.await(5, TimeUnit.SECONDS)) {
+                    Thread.sleep(50)
+                    client.cancelActive()
+                }
+            }
+            canceller.isDaemon = true
+            canceller.start()
+
+            val t0 = System.currentTimeMillis()
+            try {
+                client.chatStream(cfg, sampleMessages(), JSONArray()) {}
+                fail("Expected cancelled IOException")
+            } catch (e: IOException) {
+                val elapsedMs = System.currentTimeMillis() - t0
+                assertTrue("Expected prompt cancellation, took ${elapsedMs}ms", elapsedMs < 3_000L)
+                assertTrue(e.message.orEmpty().lowercase().contains("cancelled"))
+                assertEquals(1, serverAttempts.get())
+            }
+        } finally {
+            releaseServer.countDown()
+            runCatching { ss.close() }
+            httpClient.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun retryHandlesHttp2ShutdownAndStreamResetWithCanRetryAndCancelGuards() {
+        val preHeaderAttempts = AtomicInteger(0)
+        val recordedDelays = mutableListOf<Long>()
+        val recovered = SseStreamClient.executeWithRetry(
+            maxAttempts = 3,
+            baseDelayMs = 100L,
+            sleepFn = { recordedDelays.add(it) },
+        ) { attempt ->
+            preHeaderAttempts.incrementAndGet()
+            when (attempt) {
+                0 -> throw ConnectionShutdownException()
+                1 -> throw StreamResetException(ErrorCode.REFUSED_STREAM)
+                else -> "h2-recovered"
+            }
+        }
+        assertEquals("h2-recovered", recovered)
+        assertEquals(3, preHeaderAttempts.get())
+        assertEquals(1, recordedDelays.size)
+        assertTrue(recordedDelays[0] >= 200L)
+
+        val eofDelays = mutableListOf<Long>()
+        val recoveredEof = SseStreamClient.executeWithRetry(
+            maxAttempts = 3,
+            baseDelayMs = 100L,
+            sleepFn = { eofDelays.add(it) },
+        ) { attempt ->
+            when (attempt) {
+                0 -> throw IOException("unexpected end of stream", EOFException())
+                1 -> throw IOException("unexpected end of stream", EOFException())
+                else -> "eof-recovered"
+            }
+        }
+        assertEquals("eof-recovered", recoveredEof)
+        assertEquals(1, eofDelays.size)
+        assertTrue(eofDelays[0] >= 200L)
+
+        val postDeltaErrors = listOf<IOException>(
+            ConnectionShutdownException(),
+            StreamResetException(ErrorCode.INTERNAL_ERROR),
+        )
+        for (err in postDeltaErrors) {
+            val attempts = AtomicInteger(0)
+            try {
+                SseStreamClient.executeWithRetry(
+                    maxAttempts = 3,
+                    baseDelayMs = 1L,
+                    canRetry = { false },
+                    sleepFn = {},
+                ) {
+                    attempts.incrementAndGet()
+                    throw err
+                }
+                fail("Expected ${err.javaClass.simpleName} without retry")
+            } catch (thrown: IOException) {
+                assertTrue(thrown === err)
+                assertEquals(1, attempts.get())
+            }
+        }
+
+        val cancelErrors = listOf<IOException>(
+            ConnectionShutdownException(),
+            StreamResetException(ErrorCode.CANCEL),
+            IOException("Canceled"),
+        )
+        for (err in cancelErrors) {
+            val attempts = AtomicInteger(0)
+            val cancelled = AtomicBoolean(false)
+            try {
+                SseStreamClient.executeWithRetry(
+                    maxAttempts = 3,
+                    baseDelayMs = 1L,
+                    isCancelled = { cancelled.get() },
+                    canRetry = { true },
+                    sleepFn = {},
+                ) {
+                    attempts.incrementAndGet()
+                    cancelled.set(true)
+                    throw err
+                }
+                fail("Expected cancelled IOException")
+            } catch (thrown: IOException) {
+                assertTrue(thrown.message.orEmpty().lowercase().contains("cancelled"))
+                assertEquals(1, attempts.get())
+            }
+        }
+    }
+
+    @Test
+    fun wireHeadersDisableCompressionForSseAndDecodeGzipForJsonAndModels() {
+        fun gzip(text: String): ByteArray = ByteArrayOutputStream().use { bos ->
+            GZIPOutputStream(bos).use { it.write(text.toByteArray(StandardCharsets.UTF_8)) }
+            bos.toByteArray()
+        }
+
+        val capturedHeaders = AtomicReference<Map<String, List<String>>>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val reqBody = exchange.requestBody.readBytes().toString(StandardCharsets.UTF_8)
+            val headerCopy = exchange.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.toList() }
+            capturedHeaders.set(headerCopy)
+            when (exchange.requestURI.path) {
+                "/chat/completions" -> {
+                    val isStream = JSONObject(reqBody).optBoolean("stream", false)
+                    if (isStream) {
+                        val sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed ok\"}}]}\n\ndata: [DONE]\n\n"
+                        val bytes = sse.toByteArray(StandardCharsets.UTF_8)
+                        exchange.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+                        exchange.sendResponseHeaders(200, bytes.size.toLong())
+                        exchange.responseBody.use { it.write(bytes) }
+                    } else {
+                        val json = """{"choices":[{"message":{"role":"assistant","content":"Gzipped chat reply"}}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}"""
+                        val gz = gzip(json)
+                        exchange.responseHeaders.set("Content-Type", "application/json")
+                        exchange.responseHeaders.set("Content-Encoding", "gzip")
+                        exchange.sendResponseHeaders(200, gz.size.toLong())
+                        exchange.responseBody.use { it.write(gz) }
+                    }
+                }
+                "/zen/go/v1/models" -> {
+                    val catalog = """{"data":[{"id":"gzip-test-model","name":"Gzip Model","modalities":{"input":["text","image"]},"capabilities":{"tools":{"supported":true}},"api":{"chat-completions":{"base_url":"https://example.invalid/v1"}},"pricing":{"input":0.10}}]}"""
+                    val gz = gzip(catalog)
+                    exchange.responseHeaders.set("Content-Type", "application/json")
+                    exchange.responseHeaders.set("Content-Encoding", "gzip")
+                    exchange.sendResponseHeaders(200, gz.size.toLong())
+                    exchange.responseBody.use { it.write(gz) }
+                }
+                else -> {
+                    exchange.sendResponseHeaders(404, -1)
+                    exchange.responseBody.close()
+                }
+            }
+        }
+        server.start()
+        val baseUrl = "http://127.0.0.1:${server.address.port}"
+        val redirectUrl = baseUrl.toHttpUrl()
+        val httpClient = ProviderClient.defaultHttpClient().newBuilder()
+            .addInterceptor(
+                Interceptor { chain ->
+                    val req = chain.request()
+                    val rewritten = if (req.url.host == "opencode.ai") {
+                        req.newBuilder()
+                            .url(
+                                req.url.newBuilder()
+                                    .scheme(redirectUrl.scheme)
+                                    .host(redirectUrl.host)
+                                    .port(redirectUrl.port)
+                                    .build()
+                            )
+                            .build()
+                    } else {
+                        req
+                    }
+                    chain.proceed(rewritten)
+                }
+            )
+            .build()
+
+        try {
+            val client = ProviderClient(retryBaseDelayMs = 10L, httpClient = httpClient)
+            val streamResp = client.chatStream(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENAI,
+                    apiKey = "k",
+                    model = "gpt-4o",
+                    sessionId = "ses_hdr_1",
+                    baseUrlOverride = baseUrl,
+                    stream = true,
+                ),
+                sampleMessages(),
+                JSONArray(),
+            ) {}
+            assertEquals("Streamed ok", streamResp.content)
+            val streamHdrs = capturedHeaders.get()
+            assertEquals(listOf("identity"), streamHdrs["accept-encoding"])
+            val streamCt = streamHdrs["content-type"].orEmpty()
+            assertEquals(1, streamCt.size)
+            assertTrue(streamCt[0].lowercase().startsWith("application/json"))
+
+            val jsonResp = client.chat(
+                ProviderClient.RequestConfig(
+                    provider = ProviderClient.PROVIDER_OPENAI,
+                    apiKey = "k",
+                    model = "gpt-4o",
+                    sessionId = "ses_hdr_2",
+                    baseUrlOverride = baseUrl,
+                    stream = false,
+                ),
+                sampleMessages(),
+                JSONArray(),
+            )
+            assertEquals("Gzipped chat reply", jsonResp.content)
+            val jsonHdrs = capturedHeaders.get()
+            assertTrue(jsonHdrs["accept-encoding"].orEmpty().any { it.contains("gzip", ignoreCase = true) })
+            assertEquals(1, jsonHdrs["content-type"].orEmpty().size)
+
+            val models = client.fetchModels(ProviderClient.PROVIDER_OPENCODE_GO, forceRefresh = true)
+            assertTrue(models.any { it.id == "gzip-test-model" })
+            val modelHdrs = capturedHeaders.get()
+            assertTrue(modelHdrs["accept-encoding"].orEmpty().any { it.contains("gzip", ignoreCase = true) })
+        } finally {
+            ProviderClient.clearModelCache(ProviderClient.PROVIDER_OPENCODE_GO)
+            server.stop(0)
+            httpClient.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun recoversFromStalePooledHttp11ConnectionOnPostAndModelsGet() {
+        val acceptedSockets = AtomicInteger(0)
+        val droppedReusedRequests = AtomicInteger(0)
+        val postEofFailures = AtomicInteger(0)
+        val server = java.net.ServerSocket(0, 10, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            fun readHttpRequest(input: java.io.InputStream): String? {
+                val buf = java.io.ByteArrayOutputStream()
+                var matched = 0
+                val marker = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+                while (matched < 4) {
+                    val b = input.read()
+                    if (b < 0) return null
+                    buf.write(b)
+                    matched = if (b.toByte() == marker[matched]) matched + 1 else if (b.toByte() == marker[0]) 1 else 0
+                }
+                val headerText = buf.toString(StandardCharsets.UTF_8)
+                val cl = headerText.lines()
+                    .firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(":")
+                    ?.trim()
+                    ?.toIntOrNull()
+                    ?: 0
+                if (cl > 0) {
+                    val body = ByteArray(cl)
+                    var off = 0
+                    while (off < cl) {
+                        val r = input.read(body, off, cl - off)
+                        if (r < 0) break
+                        off += r
+                    }
+                }
+                return headerText.lines().firstOrNull().orEmpty()
+            }
+
+            fun writeJson(out: java.io.OutputStream, json: String) {
+                val payload = json.toByteArray(StandardCharsets.UTF_8)
+                val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.size}\r\nConnection: keep-alive\r\n\r\n"
+                out.write(head.toByteArray(StandardCharsets.US_ASCII))
+                out.write(payload)
+                out.flush()
+            }
+
+            try {
+                while (!server.isClosed) {
+                    val sock = server.accept()
+                    val idx = acceptedSockets.incrementAndGet()
+                    sock.soTimeout = 5_000
+                    sock.use { s ->
+                        val reqLine = readHttpRequest(s.getInputStream()) ?: return@use
+                        if (reqLine.contains("/zen/go/v1/models")) {
+                            writeJson(
+                                s.getOutputStream(),
+                                """{"data":[{"id":"stale-recovered-$idx","name":"Recovered","modalities":{"input":["text","image"]},"capabilities":{"tools":{"supported":true}},"api":{"chat-completions":{"base_url":"https://example.invalid/v1"}},"pricing":{"input":0.0}}]}""",
+                            )
+                        } else {
+                            writeJson(
+                                s.getOutputStream(),
+                                """{"choices":[{"message":{"role":"assistant","content":"ok-$idx"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}""",
+                            )
+                            if (idx <= 2) {
+                                val reusedReq = readHttpRequest(s.getInputStream())
+                                if (reusedReq != null) {
+                                    droppedReusedRequests.incrementAndGet()
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val baseUrl = "http://127.0.0.1:${server.localPort}"
+        val redirectUrl = baseUrl.toHttpUrl()
+        val httpClient = ProviderClient.defaultHttpClient().newBuilder()
+            .eventListener(
+                object : EventListener() {
+                    override fun callFailed(call: okhttp3.Call, ioe: IOException) {
+                        if (call.request().method == "POST") {
+                            var cur: Throwable? = ioe
+                            while (cur != null) {
+                                if (cur is java.io.EOFException) {
+                                    postEofFailures.incrementAndGet()
+                                    break
+                                }
+                                cur = cur.cause
+                            }
+                        }
+                    }
+                }
+            )
+            .addInterceptor(
+                Interceptor { chain ->
+                    val req = chain.request()
+                    val rewritten = if (req.url.host == "opencode.ai") {
+                        req.newBuilder()
+                            .url(
+                                req.url.newBuilder()
+                                    .scheme(redirectUrl.scheme)
+                                    .host(redirectUrl.host)
+                                    .port(redirectUrl.port)
+                                    .build()
+                            )
+                            .build()
+                    } else {
+                        req
+                    }
+                    chain.proceed(rewritten)
+                }
+            )
+            .build()
+
+        try {
+            val client = ProviderClient(retryBaseDelayMs = 10L, httpClient = httpClient)
+            val cfg = ProviderClient.RequestConfig(
+                provider = ProviderClient.PROVIDER_OPENAI,
+                apiKey = "k",
+                model = "gpt-4o",
+                sessionId = "ses_stale",
+                baseUrlOverride = baseUrl,
+                stream = false,
+            )
+
+            assertEquals("ok-1", client.chat(cfg, sampleMessages(), JSONArray()).content)
+            assertEquals("ok-2", client.chat(cfg, sampleMessages(), JSONArray()).content)
+
+            val models = client.fetchModels(ProviderClient.PROVIDER_OPENCODE_GO, forceRefresh = true)
+            assertTrue(models.any { it.id == "stale-recovered-3" })
+            assertEquals(2, droppedReusedRequests.get())
+            assertEquals(1, postEofFailures.get())
+            assertEquals(3, acceptedSockets.get())
+        } finally {
+            ProviderClient.clearModelCache(ProviderClient.PROVIDER_OPENCODE_GO)
+            runCatching { server.close() }
+            serverThread.join(1_000)
+            httpClient.connectionPool.evictAll()
         }
     }
 }
