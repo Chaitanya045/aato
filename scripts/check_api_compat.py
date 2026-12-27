@@ -47,8 +47,9 @@ ABSTRACT_SB_METHODS = {
 # Explicit SDK_INT-guarded Android API > 31 usages in page/sharath/aato/.
 # Any new API > 31 call must be guarded with Build.VERSION.SDK_INT and listed here.
 GUARDED_APP_CALLS = {
-    # AatoAccessibilityService: SDK_INT >= 34 (isAccessibilityDataSensitive), SDK_INT >= 36 (getChecked)
+    # AatoAccessibilityService: SDK_INT >= 34 (isAccessibilityDataSensitive, takeScreenshotOfWindow), SDK_INT >= 36 (getChecked)
     ("page/sharath/aato/service/AatoAccessibilityService", "android/view/accessibility/AccessibilityNodeInfo", "isAccessibilityDataSensitive"),
+    ("page/sharath/aato/service/AatoAccessibilityService", "android/accessibilityservice/AccessibilityService", "takeScreenshotOfWindow"),
     ("page/sharath/aato/service/AatoAccessibilityService", "android/view/accessibility/AccessibilityNodeInfo", "getChecked"),
     # AatoAgentService: SDK_INT >= 36 (Promoted Live Update ProgressStyle)
     ("page/sharath/aato/service/AatoAgentService", "android/app/Notification$ProgressStyle", None),
