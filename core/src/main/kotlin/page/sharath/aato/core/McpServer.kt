@@ -861,8 +861,8 @@ class McpServer(
                     "phone state | phone snap [--all] | phone find <query> | phone screenshot [--width 540] [--quality 75] | " +
                     "phone tap <@ref|x y> [--snap] | phone click <@ref> [--snap] | phone longpress <@ref|x y> [--snap] | " +
                     "phone tap_text <query> [--exact] [--scroll] [--snap] | phone type <@ref|@focused> <text> [--clear] [--submit] [--snap] | " +
-                    "phone swipe <up|down|left|right|x1 y1 x2 y2> [--snap] | phone scroll <down|up|left|right> [--snap] | " +
-                    "phone scroll_to <query> [--dir up|down] [--max 5] | phone key <back|home|recents|enter> [--snap] | " +
+                    "phone swipe [@ref] <up|down|left|right|x1 y1 x2 y2> [--snap] | phone scroll [@ref] <down|up|left|right> [--snap] | " +
+                    "phone scroll_to [@ref] <query> [--dir down|up|left|right] [--max 5] | phone key <back|home|recents|enter> [--snap] | " +
                     "phone open <app|pkg|url> [--snap] | phone settings <wifi|bt|battery|location|display|app|notif|sound|accessibility> | " +
                     "phone clipboard [get|set <text>] | phone notif_reply <key> <text> | phone apps [query] | phone wait <ms|--text \"...\"|--app <pkg>> | " +
                     "ask --mode <takeover|choice|input> --title \"...\" [--body \"...\"] [--choices \"A,B\"]"

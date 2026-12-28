@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -72,11 +73,21 @@ class TortureActivity : Activity() {
         handleModeIntent(intent)
     }
 
+    private var activeDialog: Dialog? = null
+
     private fun handleModeIntent(intent: Intent?) {
+        activeDialog?.dismiss()
+        activeDialog = null
         currentMode = intent?.getStringExtra("mode")?.ifBlank { "bank_obscured" } ?: "bank_obscured"
         events.clear()
         writeEventsFile()
         renderMode(currentMode)
+    }
+
+    override fun onDestroy() {
+        activeDialog?.dismiss()
+        activeDialog = null
+        super.onDestroy()
     }
 
     private fun record(event: String, detail: String = "", obscuredFlags: Int = 0) {
@@ -90,7 +101,7 @@ class TortureActivity : Activity() {
         Log.i(TAG, obj.toString())
         writeEventsFile()
         runOnUiThread {
-            if (::statusBanner.isInitialized) {
+            if (::statusBanner.isInitialized && !event.endsWith("_SCROLL")) {
                 statusBanner.text = "[$currentMode] $event: $detail"
             }
         }
@@ -129,6 +140,9 @@ class TortureActivity : Activity() {
             "canvas_vision" -> buildCanvasVisionScreen()
             "search_input" -> buildSearchInputScreen()
             "a11y_scroll_fallback" -> buildA11yScrollFallbackScreen()
+            "header_feed_scroll" -> buildHeaderFeedScrollScreen()
+            "multi_carousel" -> buildMultiCarouselScreen()
+            "modal_sheet_scroll" -> buildModalSheetScrollScreen()
             else -> buildBankObscuredScreen()
         }
 
@@ -499,6 +513,253 @@ class TortureActivity : Activity() {
         }
         scroll.addView(col)
         return scroll
+    }
+
+    /**
+     * Scroll Case A: Fixed header with 30 static labels/chips above a 35-item vertical ScrollView.
+     * Reproduces the 28-node visibleTreeFingerprint() header bias (double-scroll overshoot + 1-swipe abort).
+     */
+    private fun buildHeaderFeedScrollScreen(): View {
+        val outer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E5E7EB"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Market", "Deliver to Home", "Express 15m", "Cart (2)").forEach { label ->
+            titleRow.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+            })
+        }
+        header.addView(titleRow)
+
+        val chipGroups = listOf(
+            listOf("All", "Deals", "Fresh", "Snacks", "Drinks", "Bakery", "Dairy", "Pantry", "Frozen"),
+            listOf("Top Rated", "Fast", "Under $10", "Organic", "Vegan", "New", "Bundles", "Sale", "Local"),
+            listOf("Sort: Popular", "Price Low", "Price High", "Rating 4+", "Free Ship", "In Stock", "Prime", "Saved", "History"),
+        )
+        for (group in chipGroups) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (chip in group) {
+                row.addView(TextView(this).apply {
+                    text = chip
+                    textSize = 9f
+                    setTextColor(Color.parseColor("#374151"))
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                })
+            }
+            header.addView(row)
+        }
+
+        val scroll = ScrollView(this).apply {
+            contentDescription = "Main Feed List"
+            filterTouchesWhenObscured = true
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(40))
+        }
+        for (i in 1..35) {
+            val item = TextView(this).apply {
+                text = "Feed Item #$i · Fresh Bundle $i · $${10 + i}.00"
+                textSize = 16f
+                setTextColor(Color.parseColor("#111827"))
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(16), dp(20), dp(16), dp(20))
+                isClickable = true
+                setOnClickListener {
+                    record("HEADER_FEED_ITEM_CLICKED", "Item #$i")
+                    setBackgroundColor(Color.parseColor("#D1FAE5"))
+                }
+            }
+            list.addView(
+                item,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                },
+            )
+        }
+        scroll.addView(list)
+        var lastScrollY = 0
+        var lastRecordedTs = 0L
+        scroll.viewTreeObserver.addOnScrollChangedListener {
+            if (currentMode != "header_feed_scroll") return@addOnScrollChangedListener
+            val y = scroll.scrollY
+            val now = System.currentTimeMillis()
+            if (kotlin.math.abs(y - lastScrollY) >= dp(40) && now - lastRecordedTs >= 250L) {
+                record("HEADER_FEED_SCROLL", "scrollY=$y")
+                lastScrollY = y
+                lastRecordedTs = now
+            }
+        }
+
+        outer.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        outer.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return outer
+    }
+
+    /**
+     * Scroll Case B: Two horizontal carousels (Row 1 larger, Row 2 smaller) inside a vertical page.
+     * Tests targeted `phone scroll @ref right` on Row 2 without guessing pixel coordinates.
+     */
+    private fun buildMultiCarouselScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+
+        outer.addView(TextView(this).apply {
+            text = "Featured Services"
+            textSize = 17f
+            setTextColor(Color.parseColor("#111827"))
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val row1Scroll = HorizontalScrollView(this).apply {
+            contentDescription = "Featured Carousel"
+            filterTouchesWhenObscured = true
+        }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Rides", "Food", "Groceries", "DineOut", "Pay", "Laundry", "Cleaning", "Pharmacy", "Flowers", "Gifts").forEach { name ->
+            row1.addView(Button(this).apply {
+                text = name
+                setOnClickListener { record("CAROUSEL_ROW1_CLICKED", name) }
+            }, LinearLayout.LayoutParams(dp(150), dp(150)).apply { rightMargin = dp(10) })
+        }
+        row1Scroll.addView(row1)
+        row1Scroll.viewTreeObserver.addOnScrollChangedListener {
+            if (currentMode == "multi_carousel" && row1Scroll.scrollX > dp(150)) {
+                if (events.none { it.optString("event") == "CAROUSEL_ROW1_SCROLLED" }) {
+                    record("CAROUSEL_ROW1_SCROLLED", "scrollX=${row1Scroll.scrollX}")
+                }
+            }
+        }
+        outer.addView(row1Scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160)).apply { bottomMargin = dp(20) })
+
+        outer.addView(TextView(this).apply {
+            text = "Quick Actions"
+            textSize = 17f
+            setTextColor(Color.parseColor("#111827"))
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val row2Scroll = HorizontalScrollView(this).apply {
+            contentDescription = "Quick Actions Row"
+            filterTouchesWhenObscured = true
+        }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Overview", "Reviews", "Photos", "Directions", "Call", "Tickets", "Directory", "Share", "Save", "Report").forEach { name ->
+            row2.addView(Button(this).apply {
+                text = name
+                setOnClickListener {
+                    record("CAROUSEL_ROW2_CLICKED", name)
+                    setBackgroundColor(Color.parseColor("#10B981"))
+                    setTextColor(Color.WHITE)
+                }
+            }, LinearLayout.LayoutParams(dp(135), dp(72)).apply { rightMargin = dp(10) })
+        }
+        row2Scroll.addView(row2)
+        row2Scroll.viewTreeObserver.addOnScrollChangedListener {
+            if (currentMode == "multi_carousel" && row2Scroll.scrollX > dp(150)) {
+                if (events.none { it.optString("event") == "CAROUSEL_ROW2_SCROLLED" }) {
+                    record("CAROUSEL_ROW2_SCROLLED", "scrollX=${row2Scroll.scrollX}")
+                }
+            }
+        }
+        outer.addView(row2Scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(82)).apply { bottomMargin = dp(16) })
+
+        val details = TextView(this).apply {
+            text = "Place Details · 4.8 stars · Open until 11 PM"
+            textSize = 15f
+            setTextColor(Color.parseColor("#4B5563"))
+        }
+        outer.addView(details)
+        return outer
+    }
+
+    /**
+     * Scroll Case C: Foreground modal Dialog window with scrollable list over a larger background ScrollView.
+     * Tests Z-order and window-focus priority in findBestScrollContainer().
+     */
+    private fun buildModalSheetScrollScreen(): View {
+        val bgScroll = ScrollView(this).apply {
+            contentDescription = "Background Feed"
+        }
+        val bgCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(40))
+        }
+        for (i in 1..35) {
+            bgCol.addView(TextView(this).apply {
+                text = "Background Feed #$i"
+                textSize = 16f
+                setTextColor(Color.parseColor("#6B7280"))
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(16), dp(20), dp(16), dp(20))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        }
+        bgScroll.addView(bgCol)
+        bgScroll.viewTreeObserver.addOnScrollChangedListener {
+            if (currentMode == "modal_sheet_scroll" && bgScroll.scrollY > dp(120)) {
+                if (events.none { it.optString("event") == "BG_LIST_SCROLLED" }) {
+                    record("BG_LIST_SCROLLED", "scrollY=${bgScroll.scrollY}")
+                }
+            }
+        }
+
+        rootBox.post {
+            if (currentMode != "modal_sheet_scroll" || isFinishing || isDestroyed) return@post
+            val dlg = Dialog(this)
+            dlg.setCancelable(false)
+            val sheet = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(16), dp(16), dp(16), dp(16))
+            }
+            sheet.addView(TextView(this).apply {
+                text = "Choose Delivery Window"
+                textSize = 18f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(0, 0, 0, dp(10))
+            })
+            val modalScroll = ScrollView(this).apply {
+                contentDescription = "Modal Options List"
+            }
+            val modalCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            for (i in 1..25) {
+                modalCol.addView(Button(this).apply {
+                    text = "Sheet Option #$i"
+                    setOnClickListener {
+                        record("MODAL_ITEM_CLICKED", "Sheet Option #$i")
+                        text = "Selected #$i ✓"
+                    }
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(8) })
+            }
+            modalScroll.addView(modalCol)
+            modalScroll.viewTreeObserver.addOnScrollChangedListener {
+                if (currentMode == "modal_sheet_scroll" && modalScroll.scrollY > dp(180)) {
+                    if (events.none { it.optString("event") == "MODAL_LIST_SCROLLED" }) {
+                        record("MODAL_LIST_SCROLLED", "scrollY=${modalScroll.scrollY}")
+                    }
+                }
+            }
+            sheet.addView(modalScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(290)))
+            dlg.setContentView(sheet)
+            dlg.window?.apply {
+                addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+                setDimAmount(0f)
+                setGravity(Gravity.BOTTOM)
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            dlg.show()
+            activeDialog = dlg
+        }
+        return bgScroll
     }
 
     /**

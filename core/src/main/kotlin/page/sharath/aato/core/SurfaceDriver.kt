@@ -51,6 +51,7 @@ interface SurfaceDriver {
         val windowLayer: Int = 0,
         val windowType: String = "APPLICATION",
         val stableUid: String = "",
+        val scrollAxes: String = "",
     ) {
         fun toCompactLine(screenWidth: Int, screenHeight: Int): String {
             val sw = screenWidth.coerceAtLeast(1)
@@ -58,7 +59,10 @@ interface SurfaceDriver {
             val flags = buildString {
                 if (clickable) append('C')
                 if (editable) append('E')
-                if (scrollable) append('S')
+                if (scrollable) {
+                    append('S')
+                    if (scrollAxes.isNotBlank()) append(scrollAxes.lowercase(Locale.ROOT))
+                }
                 if (checkable) append(if (checked) "K+" else "K-")
                 if (focused) append('F')
                 if (!enabled) append('D')
@@ -86,9 +90,16 @@ interface SurfaceDriver {
             val label = withState.replace('\n', ' ').take(140)
             val nx = (bounds.centerX * 1000) / sw
             val ny = (bounds.centerY * 1000) / sh
+            val sizeSuffix = if (scrollable) {
+                val nw = (bounds.width * 1000) / sw
+                val nh = (bounds.height * 1000) / sh
+                " [${nw}x${nh}]"
+            } else {
+                ""
+            }
             val idShort = viewId.substringAfterLast('/')
             val idSuffix = if (idShort.isNotBlank()) " #$idShort" else ""
-            return "$ref [$shortCls:$flags] \"$label\" @($nx,$ny)$idSuffix"
+            return "$ref [$shortCls:$flags] \"$label\" @($nx,$ny)$sizeSuffix$idSuffix"
         }
     }
 
@@ -161,6 +172,7 @@ interface SurfaceDriver {
     fun tapPoint(x: Int, y: Int, longPress: Boolean = false): String
     fun typeInto(ref: String, text: String, clear: Boolean = false, submit: Boolean = false): String
     fun swipe(direction: String, distanceRatio: Float = 0.6f, durationMs: Long = 260): String
+    fun swipeRef(ref: String, direction: String, durationMs: Long = 420): String = swipe(direction, 0.55f, durationMs)
     fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = 260): String
     fun pressKey(key: String): String
 
@@ -175,7 +187,7 @@ interface SurfaceDriver {
     fun queryData(source: String, args: List<String>): DataQueryResult
 
     fun tapText(query: String, exact: Boolean = false, scroll: Boolean = false): String = "Unsupported: tapText"
-    fun scrollToText(query: String, direction: String = "up", maxSwipes: Int = 5): String = "Unsupported: scrollToText"
+    fun scrollToText(query: String, direction: String = "up", maxSwipes: Int = 5, ref: String? = null): String = "Unsupported: scrollToText"
     fun readClipboard(): String = ""
     fun writeClipboard(text: String): String = "Unsupported: clipboard"
     fun getDeviceInfo(): String = "{}"

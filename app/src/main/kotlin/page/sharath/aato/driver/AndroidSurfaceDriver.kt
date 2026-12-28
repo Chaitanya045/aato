@@ -86,6 +86,9 @@ class AndroidSurfaceDriver(
     override fun swipe(direction: String, distanceRatio: Float, durationMs: Long): String =
         requireA11y().swipeSmart(direction, durationMs, app.policy)
 
+    override fun swipeRef(ref: String, direction: String, durationMs: Long): String =
+        requireA11y().swipeSmart(direction, durationMs, app.policy, targetRef = ref)
+
     override fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): String =
         requireA11y().swipeCoords(x1, y1, x2, y2, durationMs, app.policy)
 
@@ -97,8 +100,8 @@ class AndroidSurfaceDriver(
         return requireA11y().tapText(query, exact, scroll, app.policy, approved)
     }
 
-    override fun scrollToText(query: String, direction: String, maxSwipes: Int): String =
-        requireA11y().scrollToText(query, direction, maxSwipes, app.policy)
+    override fun scrollToText(query: String, direction: String, maxSwipes: Int, ref: String?): String =
+        requireA11y().scrollToText(query, direction, maxSwipes, app.policy, targetRef = ref)
 
     override fun readClipboard(): String {
         val result = AtomicReference("")
