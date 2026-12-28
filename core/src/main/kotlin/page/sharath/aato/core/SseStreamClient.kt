@@ -1,5 +1,7 @@
 package page.sharath.aato.core
 
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 import java.io.BufferedReader
 import java.io.EOFException
 import java.io.IOException
@@ -126,12 +128,38 @@ object SseStreamClient {
     fun isRetryableStatus(statusCode: Int): Boolean =
         statusCode == 429 || statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504
 
-    fun isRetryableTransportError(e: IOException): Boolean =
-        e is SocketTimeoutException ||
-            e is ConnectException ||
-            e is EOFException ||
-            e is NoRouteToHostException ||
-            e is SocketException
+    fun isStalePooledConnectionError(e: IOException): Boolean {
+        var current: Throwable? = e
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is EOFException || current is ConnectionShutdownException) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    fun isRetryableTransportError(e: IOException): Boolean {
+        var current: Throwable? = e
+        var depth = 0
+        while (current != null && depth < 8) {
+            if (current is SocketTimeoutException ||
+                current is ConnectException ||
+                current is EOFException ||
+                current is NoRouteToHostException ||
+                current is SocketException ||
+                current is ConnectionShutdownException ||
+                current is StreamResetException
+            ) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
 
     /**
      * Parses a numeric `Retry-After` header (seconds, integer or decimal) into milliseconds,
@@ -193,6 +221,7 @@ object SseStreamClient {
                 val delayMs = computeBackoffDelayMs(attempt, e.retryAfterHeader, baseDelayMs, maxDelayMs)
                 sleepBeforeRetry(delayMs, isCancelled, sleepFn, e)
             } catch (e: IOException) {
+                if (isCancelled()) throw IOException("Request cancelled.", e)
                 if (!isRetryableTransportError(e)) throw e
                 val err = if (e is SocketTimeoutException) {
                     IOException("Request timed out. Check your connection and retry.", e)
@@ -202,7 +231,11 @@ object SseStreamClient {
                 lastErr = err
                 val retry = !isCancelled() && canRetry() && attempt + 1 < totalAttempts
                 if (!retry) throw err
-                val delayMs = computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs)
+                val delayMs = if (attempt == 0 && isStalePooledConnectionError(e)) {
+                    0L
+                } else {
+                    computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs)
+                }
                 sleepBeforeRetry(delayMs, isCancelled, sleepFn, err)
             }
         }

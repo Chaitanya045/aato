@@ -1,16 +1,21 @@
 package page.sharath.aato.core
 
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
-import java.net.HttpURLConnection
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -26,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class ProviderClient(
     private val retryBaseDelayMs: Long = SseStreamClient.DEFAULT_BASE_DELAY_MS,
+    private val httpClient: OkHttpClient = defaultHttpClient,
 ) : LlmBackend {
     companion object {
         const val PROVIDER_OPENCODE_GO = "opencode-go"
@@ -40,6 +46,7 @@ class ProviderClient(
         const val DEFAULT_OPENROUTER_MODEL = "meta/muse-ember-1.1"
 
         private const val USER_AGENT = "Aato/1.0"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val OPENCODE_GO_MODELS_URL = "https://opencode.ai/zen/go/v1/models"
         private const val OPENCODE_ZEN_MODELS_URL = "https://opencode.ai/zen/v1/models"
         private const val OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -52,6 +59,20 @@ class ProviderClient(
         private const val GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
         private val modelCache = ConcurrentHashMap<String, List<ModelInfo>>()
+        private val defaultHttpClient: OkHttpClient by lazy { defaultHttpClient() }
+
+        internal fun clearModelCache(provider: String? = null) {
+            if (provider == null) modelCache.clear() else modelCache.remove(provider)
+        }
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
     }
 
     data class ModelInfo(
@@ -111,14 +132,20 @@ class ProviderClient(
         val stream: Boolean = true,
     )
 
-    private val activeConn = AtomicReference<HttpURLConnection?>(null)
+    private val modelsClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+    private val activeCall = AtomicReference<Call?>(null)
     private val activeCancelled = AtomicBoolean(false)
 
     override fun cancelActive() {
         activeCancelled.set(true)
-        activeConn.getAndSet(null)?.let { conn ->
-            runCatching { conn.disconnect() }
-        }
+        activeCall.getAndSet(null)?.cancel()
     }
 
     fun fetchModels(provider: String, forceRefresh: Boolean = false): List<ModelInfo> {
@@ -333,10 +360,12 @@ class ProviderClient(
 
     private fun baseHeaders(config: RequestConfig, acceptSse: Boolean): MutableMap<String, String> {
         val headers = mutableMapOf(
-            "Content-Type" to "application/json",
             "User-Agent" to USER_AGENT,
             "Accept" to if (acceptSse) "text/event-stream, application/json" else "application/json",
         )
+        if (acceptSse) {
+            headers["Accept-Encoding"] = "identity"
+        }
         when (config.provider) {
             PROVIDER_OPENROUTER -> {
                 headers["HTTP-Referer"] = "https://aato.sharath.page"
@@ -1455,9 +1484,15 @@ class ProviderClient(
             )
         } catch (e: HttpStatusException) {
             if (e.statusCode == 404) {
+                val fallbackHeaders = baseHeaders(config, acceptSse = false).apply {
+                    put("x-goog-api-key", config.apiKey)
+                    if (config.provider != PROVIDER_GEMINI) {
+                        put("Authorization", "Bearer ${config.apiKey}")
+                    }
+                }
                 httpPostStreaming(
                     urlStr = nonStreamUrl,
-                    headers = headers,
+                    headers = fallbackHeaders,
                     jsonBody = body.toString(),
                     canRetry = canRetry,
                     onSse = { reader -> parseGeminiSse(reader, config.model, startMs, onDelta) },
@@ -1630,14 +1665,19 @@ class ProviderClient(
     }
 
     private fun httpGet(urlStr: String): String {
-        val conn = (URI(urlStr).toURL().openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 15_000
-            readTimeout = 20_000
-            setRequestProperty("User-Agent", USER_AGENT)
-            setRequestProperty("Accept", "application/json")
+        val request = Request.Builder()
+            .url(urlStr)
+            .get()
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        modelsClient.newCall(request).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw HttpStatusException(resp.code, formatHttpError(resp.code, text), resp.header("Retry-After"))
+            }
+            return text
         }
-        return readResponse(conn)
     }
 
     private fun httpPostStreaming(
@@ -1648,7 +1688,16 @@ class ProviderClient(
         onSse: (BufferedReader) -> ChatResponse,
         onJson: (String) -> ChatResponse,
     ): ChatResponse {
-        val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+        val requestBody = jsonBody.toByteArray(StandardCharsets.UTF_8).toRequestBody(JSON_MEDIA_TYPE)
+        val request = Request.Builder()
+            .url(urlStr)
+            .apply {
+                for ((k, v) in headers) {
+                    header(k, v)
+                }
+            }
+            .post(requestBody)
+            .build()
         return SseStreamClient.executeWithRetry(
             maxAttempts = SseStreamClient.DEFAULT_MAX_ATTEMPTS,
             baseDelayMs = retryBaseDelayMs,
@@ -1656,47 +1705,37 @@ class ProviderClient(
             isCancelled = { activeCancelled.get() },
             canRetry = canRetry,
         ) {
-            val conn = (URI(urlStr).toURL().openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 20_000
-                readTimeout = 90_000
-                for ((k, v) in headers) setRequestProperty(k, v)
-            }
-            activeConn.set(conn)
+            val call = httpClient.newCall(request)
+            activeCall.set(call)
             try {
-                conn.outputStream.use { it.write(bytes) }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    val errStream = conn.errorStream ?: runCatching { conn.inputStream }.getOrNull()
-                    val text = errStream?.let { s ->
-                        BufferedReader(InputStreamReader(s, StandardCharsets.UTF_8)).use { it.readText() }
-                    }.orEmpty()
-                    val friendly = formatHttpError(code, text)
-                    throw HttpStatusException(code, friendly, conn.getHeaderField("Retry-After"))
+                if (activeCancelled.get()) {
+                    call.cancel()
+                    throw IOException("Request cancelled.")
                 }
-                val contentType = conn.contentType.orEmpty().lowercase(Locale.ROOT)
-                BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                    if (contentType.contains("text/event-stream")) {
-                        onSse(reader)
-                    } else {
-                        onJson(reader.readText())
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val text = resp.body?.string().orEmpty()
+                        throw HttpStatusException(resp.code, formatHttpError(resp.code, text), resp.header("Retry-After"))
                     }
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+                    val body = resp.body
+                    val result = if (contentType.contains("text/event-stream")) {
+                        val stream = body?.byteStream() ?: throw IOException("Empty SSE response body.")
+                        BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { reader ->
+                            onSse(reader)
+                        }
+                    } else {
+                        onJson(body?.string().orEmpty())
+                    }
+                    if (activeCancelled.get()) {
+                        throw IOException("Request cancelled.")
+                    }
+                    result
                 }
             } finally {
-                activeConn.compareAndSet(conn, null)
+                activeCall.compareAndSet(call, null)
             }
         }
-    }
-
-    private fun readResponse(conn: HttpURLConnection): String {
-        val code = conn.responseCode
-        val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-        val text = BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { it.readText() }
-        if (code !in 200..299) {
-            throw HttpStatusException(code, formatHttpError(code, text), conn.getHeaderField("Retry-After"))
-        }
-        return text
     }
 
     private fun formatHttpError(code: Int, rawBody: String): String = when (code) {
