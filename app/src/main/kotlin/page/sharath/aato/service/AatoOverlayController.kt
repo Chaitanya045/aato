@@ -68,9 +68,11 @@ import kotlinx.coroutines.launch
 import page.sharath.aato.AatoApp
 import page.sharath.aato.core.AgentSession
 import page.sharath.aato.core.AsrClient
+import page.sharath.aato.core.MarkdownParser
 import page.sharath.aato.core.UtteranceFilter
 import page.sharath.aato.data.StreamStore
 import page.sharath.aato.ui.AatoHaptics
+import page.sharath.aato.ui.AndroidMarkdownFormatter
 import page.sharath.aato.ui.MainActivity
 import page.sharath.aato.ui.theme.AatoAccent
 import page.sharath.aato.ui.theme.buildAatoPalette
@@ -151,6 +153,8 @@ class AatoOverlayController(
     private var dockActionGlyph: OverlayGlyphView? = null
     private var dockInlineRow: LinearLayout? = null
     private var dockInlineInput: EditText? = null
+    private var dockBankingRow: LinearLayout? = null
+    private var dockBankingLabel: TextView? = null
     private var snapAnim: ValueAnimator? = null
     private var dockedAtTop = true
 
@@ -190,6 +194,8 @@ class AatoOverlayController(
     private var askView: LinearLayout? = null
     private var askViewIsTop = false
     private var askMinPill: LinearLayout? = null
+    private var askBankingRow: LinearLayout? = null
+    private var askBankingLabel: TextView? = null
     private var askDotAnim: ValueAnimator? = null
     private var askSnapAnim: ValueAnimator? = null
     private var activeAskChatId: String? = null
@@ -208,6 +214,9 @@ class AatoOverlayController(
     private var drawerSendWrap: FrameLayout? = null
     private var drawerSendGlyph: OverlayGlyphView? = null
     private var drawerStatusLabel: TextView? = null
+    private var drawerPauseBtn: LinearLayout? = null
+    private var drawerPauseIcon: OverlayGlyphView? = null
+    private var drawerPauseText: TextView? = null
     private var drawerSelectedChatId: String = ""
     private var drawerContextAppLabel: String = ""
     private var drawerExpanded: Boolean = false
@@ -235,6 +244,12 @@ class AatoOverlayController(
     private var inOwnApp: Boolean? = null
     @Volatile
     private var inProtectedApp: Boolean = false
+    @Volatile
+    private var liveBankingPromptVisible: Boolean = false
+    @Volatile
+    private var protectedAppPackage: String = ""
+    @Volatile
+    private var protectedAppLabel: String = ""
     @Volatile
     private var onLockscreen: Boolean = false
 
@@ -267,6 +282,7 @@ class AatoOverlayController(
         val emerald: Int,
         val emeraldTint: Int,
         val emeraldStroke: Int,
+        val blue: Int,
         val amber: Int,
         val amberTint: Int,
         val amberStroke: Int,
@@ -315,6 +331,7 @@ class AatoOverlayController(
             emerald = p.emerald.toArgb(),
             emeraldTint = p.emeraldTint.toArgb(),
             emeraldStroke = p.emeraldStroke.toArgb(),
+            blue = p.blue.toArgb(),
             amber = p.amber.toArgb(),
             amberTint = p.amberTint.toArgb(),
             amberStroke = p.amberStroke.toArgb(),
@@ -425,31 +442,181 @@ class AatoOverlayController(
         }
     }
 
+    fun isLiveInteractiveSession(): Boolean =
+        isActiveSession ||
+            liveVoiceActive ||
+            skydiveBarPinned ||
+            skydiveInlineTypeOpen ||
+            activeAskPayload != null ||
+            drawerRoot != null
+
+    fun hasVisibleLiveSurface(): Boolean =
+        dockView?.isAttachedToWindow == true ||
+            askView?.isAttachedToWindow == true ||
+            drawerRoot?.isAttachedToWindow == true
+
     /**
      * Suppresses idle `TYPE_ACCESSIBILITY_OVERLAY` windows (floating orb, dismiss zone, completion
      * toast, drawer) while a protected banking/payment app is in the foreground so users never hit
      * `FLAG_WINDOW_IS_OBSCURED` / tapjacking blocks when opening their bank manually.
      */
     fun setInProtectedApp(protectedNow: Boolean) {
-        if (inProtectedApp == protectedNow) return
+        setProtectedAppState(
+            protectedNow = protectedNow,
+            showLivePrompt = false,
+            appPackage = if (protectedNow) protectedAppPackage else "",
+            appLabel = if (protectedNow) protectedAppLabel else "",
+        )
+    }
+
+    /**
+     * Coordinates banking-app overlay protection across idle and live sessions:
+     * - Idle: detaches idle orb / dismiss zone / toast cleanly so banking apps never see obscured touches.
+     * - Live: keeps the user's live Skydive bar, Ask card, or Drawer usable and surfaces a sleek
+     *   1-tap "Turn off" banking-safe option so they can disable Aato without losing control.
+     */
+    fun setProtectedAppState(
+        protectedNow: Boolean,
+        showLivePrompt: Boolean,
+        appPackage: String,
+        appLabel: String,
+    ) {
+        val changed = inProtectedApp != protectedNow ||
+            liveBankingPromptVisible != showLivePrompt ||
+            protectedAppPackage != appPackage ||
+            protectedAppLabel != appLabel
         inProtectedApp = protectedNow
-        Log.d("AatoOverlay", "setInProtectedApp=$protectedNow")
+        liveBankingPromptVisible = showLivePrompt
+        protectedAppPackage = appPackage
+        protectedAppLabel = appLabel
+        if (!changed) return
+        Log.d(
+            "AatoOverlay",
+            "setProtectedAppState protected=$protectedNow livePrompt=$showLivePrompt pkg=$appPackage label=$appLabel",
+        )
         ui.post {
             if (protectedNow) {
                 telemetryOverlay.cancelImmediate()
-                stopLiveVoiceModeInternal(immediate = true)
-                if (!isActiveSession) {
+                if (!isLiveInteractiveSession()) {
                     detachOrb(immediate = true)
                     detachDismissZone(immediate = true)
                     collapseDrawer(immediate = true)
                     dismissCompletionBanner(immediate = true)
                 }
             } else {
-                if (!isSuspended && !onLockscreen && inOwnApp != true && !isActiveSession) {
+                if (!isSuspended && !onLockscreen && inOwnApp != true && !isLiveInteractiveSession()) {
                     ensureIdleOrbIfAllowed()
                 }
             }
+            refreshBankingPromptsOnLiveSurfaces()
         }
+    }
+
+    private fun bankingPromptHeadline(): String =
+        if (protectedAppLabel.isNotBlank()) "$protectedAppLabel · Banking app" else "Banking app detected"
+
+    private fun refreshBankingPromptsOnLiveSurfaces() {
+        if (dockView != null) {
+            refreshSkydiveBarState()
+        }
+        askBankingRow?.let { row ->
+            row.visibility = if (liveBankingPromptVisible) View.VISIBLE else View.GONE
+            askBankingLabel?.text = bankingPromptHeadline()
+        }
+        refreshDrawerPauseButton()
+    }
+
+    private fun refreshDrawerPauseButton() {
+        val btn = drawerPauseBtn ?: return
+        val icon = drawerPauseIcon ?: return
+        val txt = drawerPauseText ?: return
+        val t = resolveOverlayPalette()
+        val highlight = liveBankingPromptVisible
+        btn.background = GradientDrawable().apply {
+            setColor(if (highlight) t.amberTint else t.surfaceRaised)
+            cornerRadius = 99f * dp
+            if (highlight) setStroke(hairlinePx, t.amberStroke)
+        }
+        icon.setGlyph(OverlayGlyphView.Glyph.SHIELD, if (highlight) t.amber else t.subInk)
+        txt.text = if (highlight) "Turn off" else "Pause"
+        txt.setTextColor(if (highlight) t.amber else t.ink)
+    }
+
+    private fun buildLiveBankingPromptRow(
+        t: OverlayPalette,
+        topMarginPx: Int,
+        bottomMarginPx: Int,
+    ): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(10), px(6), px(6), px(6))
+            visibility = if (liveBankingPromptVisible) View.VISIBLE else View.GONE
+            background = GradientDrawable().apply {
+                setColor(t.surfaceRaised)
+                cornerRadius = 15f * dp
+                setStroke(hairlinePx, t.amberStroke)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = topMarginPx
+                bottomMargin = bottomMarginPx
+            }
+        }
+        row.addView(
+            OverlayGlyphView(service, OverlayGlyphView.Glyph.SHIELD, t.amber),
+            LinearLayout.LayoutParams(px(14), px(14)).apply { marginEnd = px(7) },
+        )
+        val lbl = TextView(service).apply {
+            text = bankingPromptHeadline()
+            setTextColor(t.ink)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        row.addView(lbl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(6) })
+
+        val turnOffBtn = TextView(service).apply {
+            text = "Turn off"
+            contentDescription = "Turn off Aato for banking app"
+            setTextColor(t.onPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(px(11), px(5), px(11), px(5))
+            background = GradientDrawable().apply {
+                setColor(t.primary)
+                cornerRadius = 99f * dp
+            }
+            attachPressSpring(0.92f)
+            setOnClickListener { v ->
+                AatoHaptics.confirm(v)
+                val reason = protectedAppLabel.ifBlank { null }
+                AatoControlManager.pauseForBanking(service, reasonAppLabel = reason, postNotification = true)
+            }
+        }
+        row.addView(turnOffBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = px(4) })
+
+        val dismissBtn = FrameLayout(service).apply {
+            contentDescription = "Keep Aato on for this app"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(t.surface)
+            }
+            addView(
+                OverlayGlyphView(service, OverlayGlyphView.Glyph.CLOSE, t.subInk),
+                FrameLayout.LayoutParams(px(11), px(11), Gravity.CENTER),
+            )
+            attachPressSpring(0.88f)
+            setOnClickListener { v ->
+                AatoHaptics.tick(v)
+                (service as? AatoAccessibilityService)?.dismissBankingPromptForCurrentApp()
+            }
+        }
+        row.addView(dismissBtn, LinearLayout.LayoutParams(px(26), px(26)))
+        return row to lbl
     }
 
     fun isAnyOverlayAttached(): Boolean =
@@ -588,9 +755,11 @@ class AatoOverlayController(
             if (inOwnApp != true && !isSuspended && !onLockscreen) {
                 if (liveVoiceActive || skydiveBarPinned) {
                     // Keep the exact same Skydive Bar anchored — respect muted state!
-                    liveVoiceStatus = cleanTitle.takeIf { it.isNotBlank() && !it.equals("Done", ignoreCase = true) }
+                    val cleanHeadline = cleanTitle.takeIf { it.isNotBlank() && !it.equals("Done", ignoreCase = true) }
+                        ?.let { MarkdownParser.stripInline(it) }
                         ?.take(44)
-                        ?: cleanBody.lineSequence().firstOrNull()?.take(44)
+                        ?: MarkdownParser.toPlainSummary(cleanBody, 44).takeIf { it.isNotBlank() }
+                    liveVoiceStatus = cleanHeadline
                         ?: if (liveVoiceActive) "Done · listening" else "Done · mic muted"
                     if (dockView == null) attachDock() else refreshSkydiveBarState()
                     if (showCard && !inProtectedApp) {
@@ -603,6 +772,9 @@ class AatoOverlayController(
                         showAnswerCard(chatId, cleanTitle, cleanBody)
                     } else {
                         showCompletionBanner(chatId, cleanTitle, cleanBody)
+                    }
+                    if (!isLiveInteractiveSession()) {
+                        (service as? AatoAccessibilityService)?.onLiveSessionEnded()
                     }
                 }
             } else if (!liveVoiceActive && !skydiveBarPinned) {
@@ -627,6 +799,9 @@ class AatoOverlayController(
                 } else {
                     detachDock(immediate = false)
                     ensureIdleOrbIfAllowed()
+                    if (!isLiveInteractiveSession()) {
+                        (service as? AatoAccessibilityService)?.onLiveSessionEnded()
+                    }
                 }
             } else if (!liveVoiceActive && !skydiveBarPinned) {
                 detachDock(immediate = true)
@@ -657,6 +832,9 @@ class AatoOverlayController(
                     if (dockView == null) attachDock() else refreshSkydiveBarState()
                 } else {
                     ensureIdleOrbIfAllowed()
+                    if (!isLiveInteractiveSession()) {
+                        (service as? AatoAccessibilityService)?.onLiveSessionEnded()
+                    }
                 }
             } else {
                 refreshOrbVisual()
@@ -1477,14 +1655,23 @@ class AatoOverlayController(
 
         // 1. Capsule surface + crisp emerald rim while live mic or run is active
         val activeGlow = liveVoiceActive || isActiveSession
+        val hasExpandedRow = skydiveInlineTypeOpen || liveBankingPromptVisible
         (capsule.background as? GradientDrawable)?.apply {
             setColor(skydiveBarSurfaceColor(t))
-            cornerRadius = if (skydiveInlineTypeOpen) 22f * dp else 26f * dp
+            cornerRadius = if (hasExpandedRow) 22f * dp else 26f * dp
             setStroke(
-                if (activeGlow) maxOf(hairlinePx, (1.0f * dp).toInt()) else hairlinePx,
-                if (activeGlow) t.emeraldStroke else t.dockRim,
+                if (activeGlow || liveBankingPromptVisible) maxOf(hairlinePx, (1.0f * dp).toInt()) else hairlinePx,
+                when {
+                    liveBankingPromptVisible -> t.amberStroke
+                    activeGlow -> t.emeraldStroke
+                    else -> t.dockRim
+                },
             )
         }
+
+        // Banking-safe turn-off prompt row (shown when live over a banking app)
+        dockBankingRow?.visibility = if (liveBankingPromptVisible) View.VISIBLE else View.GONE
+        dockBankingLabel?.text = bankingPromptHeadline()
 
         // 2. Left 5-bar live waveform (tap to mute/unmute in-place)
         (wfWrap?.background as? GradientDrawable)?.apply {
@@ -1813,6 +2000,14 @@ class AatoOverlayController(
 
         capsule.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, topRowH))
 
+        // Inline 1-tap Banking Safe turn-off strip (only visible while live over a banking app)
+        val (bankingRow, bankingLabel) = buildLiveBankingPromptRow(
+            t = t,
+            topMarginPx = 0,
+            bottomMarginPx = px(7),
+        )
+        capsule.addView(bankingRow)
+
         // Collapsible 1-line inline type row (Skydive instant Voice <-> Type without giant drawer)
         val inlineRow = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1992,6 +2187,8 @@ class AatoOverlayController(
             dockActionGlyph = actionGlyph
             dockInlineRow = inlineRow
             dockInlineInput = inlineInput
+            dockBankingRow = bankingRow
+            dockBankingLabel = bankingLabel
             refreshSkydiveBarState()
             if (isAnimationsEnabled()) {
                 host.alpha = 0f
@@ -2042,6 +2239,8 @@ class AatoOverlayController(
         dockActionGlyph = null
         dockInlineRow = null
         dockInlineInput = null
+        dockBankingRow = null
+        dockBankingLabel = null
 
         if (immediate || !isAnimationsEnabled() || !dock.isAttachedToWindow) {
             if (dock.isAttachedToWindow) runCatching { wm.removeViewImmediate(dock) }
@@ -2084,6 +2283,8 @@ class AatoOverlayController(
         askSnapAnim = null
         askView?.let { if (it.isAttachedToWindow) runCatching { wm.removeViewImmediate(it) } }
         askView = null
+        askBankingRow = null
+        askBankingLabel = null
         askMinPill?.let { if (it.isAttachedToWindow) runCatching { wm.removeViewImmediate(it) } }
         askMinPill = null
     }
@@ -2097,6 +2298,8 @@ class AatoOverlayController(
         val wasTop = askViewIsTop
         val pill = askMinPill
         askView = null
+        askBankingRow = null
+        askBankingLabel = null
         askViewIsTop = false
         askMinPill = null
 
@@ -2292,7 +2495,10 @@ class AatoOverlayController(
         headRow.addView(amberDot, LinearLayout.LayoutParams(px(8), px(8)).apply { marginEnd = px(9) })
 
         val titleView = TextView(service).apply {
-            text = payload.title.ifBlank { if (isTakeover) "Your turn in app" else "Needs your input" }
+            text = AndroidMarkdownFormatter.formatOverlayInline(
+                payload.title.ifBlank { if (isTakeover) "Your turn in app" else "Needs your input" },
+                toMarkdownColors(t),
+            )
             setTextColor(t.ink)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -2341,13 +2547,23 @@ class AatoOverlayController(
         headRow.addView(closeBtn, LinearLayout.LayoutParams(px(30), px(30)))
         card.addView(headRow)
 
+        val (askBankRow, askBankLabel) = buildLiveBankingPromptRow(
+            t = t,
+            topMarginPx = px(8),
+            bottomMarginPx = 0,
+        )
+        askBankingRow = askBankRow
+        askBankingLabel = askBankLabel
+        card.addView(askBankRow)
+
         if (payload.body.isNotBlank()) {
             val bodyView = TextView(service).apply {
-                text = payload.body
+                text = AndroidMarkdownFormatter.formatOverlaySpannable(payload.body, toMarkdownColors(t))
                 setTextColor(t.subInk)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setLineSpacing(2.5f * dp, 1f)
                 setPadding(0, px(6), 0, px(12))
-                maxLines = if (isTakeover) 2 else 4
+                maxLines = if (isTakeover) 3 else 5
                 ellipsize = TextUtils.TruncateAt.END
             }
             card.addView(bodyView)
@@ -2618,6 +2834,9 @@ class AatoOverlayController(
                 detachDock(immediate = immediate)
                 if (!isSuspended && !onLockscreen && inOwnApp != true && drawerRoot == null) {
                     ensureIdleOrbIfAllowed()
+                    if (!isLiveInteractiveSession()) {
+                        (service as? AatoAccessibilityService)?.onLiveSessionEnded()
+                    }
                 }
             } else {
                 refreshSkydiveBarState()
@@ -3127,34 +3346,39 @@ class AatoOverlayController(
             }
             topRow.addView(newChatBtn, LinearLayout.LayoutParams(px(34), px(34)).apply { marginEnd = px(6) })
 
+            val pauseIcon = OverlayGlyphView(service, OverlayGlyphView.Glyph.SHIELD, t.subInk)
+            val pauseText = TextView(service).apply {
+                text = "Pause"
+                setTextColor(t.ink)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            }
             val pauseControlBtn = LinearLayout(service).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                contentDescription = "Pause Screen Control for banking apps"
+                contentDescription = "Turn off Screen Control for banking apps"
                 setPadding(px(10), 0, px(11), 0)
                 background = GradientDrawable().apply {
                     setColor(t.surfaceRaised)
                     cornerRadius = 99f * dp
                 }
                 addView(
-                    OverlayGlyphView(service, OverlayGlyphView.Glyph.SHIELD, t.subInk),
+                    pauseIcon,
                     LinearLayout.LayoutParams(px(13), px(13)).apply { marginEnd = px(5) },
                 )
-                addView(
-                    TextView(service).apply {
-                        text = "Pause"
-                        setTextColor(t.ink)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    },
-                )
+                addView(pauseText)
                 attachPressSpring(0.92f)
                 setOnClickListener { v ->
                     AatoHaptics.confirm(v)
+                    val reason = protectedAppLabel.ifBlank { null }
                     collapseDrawer(immediate = true)
-                    AatoControlManager.pauseForBanking(service, reasonAppLabel = null, postNotification = true)
+                    AatoControlManager.pauseForBanking(service, reasonAppLabel = reason, postNotification = true)
                 }
             }
+            drawerPauseBtn = pauseControlBtn
+            drawerPauseIcon = pauseIcon
+            drawerPauseText = pauseText
+            refreshDrawerPauseButton()
             topRow.addView(pauseControlBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(34)).apply { marginEnd = px(6) })
 
             val expandAppBtn = FrameLayout(service).apply {
@@ -3802,7 +4026,10 @@ class AatoOverlayController(
                     }
                     card.addView(
                         TextView(service).apply {
-                            text = e.title.ifBlank { "Needs you" }
+                            text = AndroidMarkdownFormatter.formatOverlayInline(
+                                e.title.ifBlank { "Needs you" },
+                                toMarkdownColors(t),
+                            )
                             setTextColor(if (e.resolved) t.subInk else t.amber)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -3811,9 +4038,10 @@ class AatoOverlayController(
                     if (e.body.isNotBlank()) {
                         card.addView(
                             TextView(service).apply {
-                                text = e.body
+                                text = AndroidMarkdownFormatter.formatOverlaySpannable(e.body, toMarkdownColors(t))
                                 setTextColor(t.ink)
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                                setLineSpacing(2.5f * dp, 1f)
                                 setPadding(0, px(4), 0, px(10))
                             },
                         )
@@ -3874,7 +4102,7 @@ class AatoOverlayController(
                     if (e.title.isNotBlank() && e.title != "Done") {
                         box.addView(
                             TextView(service).apply {
-                                text = e.title
+                                text = AndroidMarkdownFormatter.formatOverlayInline(e.title, toMarkdownColors(t))
                                 setTextColor(t.ink)
                                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -3882,14 +4110,23 @@ class AatoOverlayController(
                         )
                     }
                     if (e.body.isNotBlank()) {
+                        val mdView = AndroidMarkdownFormatter.buildOverlayMarkdownView(
+                            ctx = service,
+                            raw = e.body,
+                            colors = toMarkdownColors(t),
+                            dp = dp,
+                            hairlinePx = hairlinePx,
+                            textSizeSp = 14f,
+                            onLinkOpened = { collapseDrawer(immediate = false) },
+                        ).apply {
+                            setPadding(0, px(4), 0, 0)
+                        }
                         box.addView(
-                            TextView(service).apply {
-                                text = formatOverlayMarkdown(e.body, t)
-                                setTextColor(t.ink)
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                                setLineSpacing(px(3).toFloat(), 1f)
-                                setPadding(0, px(3), 0, 0)
-                            },
+                            mdView,
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                            ),
                         )
                         val copyIcon = OverlayGlyphView(service, OverlayGlyphView.Glyph.COPY, t.subInk)
                         val copyText = TextView(service).apply {
@@ -4010,6 +4247,9 @@ class AatoOverlayController(
         drawerSendWrap = null
         drawerSendGlyph = null
         drawerStatusLabel = null
+        drawerPauseBtn = null
+        drawerPauseIcon = null
+        drawerPauseText = null
         drawerImeBottomPx = 0
         drawerImeAnimating = false
 
@@ -4019,6 +4259,9 @@ class AatoOverlayController(
                     if (dockView == null) attachDock() else refreshSkydiveBarState()
                 } else {
                     ensureIdleOrbIfAllowed()
+                    if (!isLiveInteractiveSession()) {
+                        (service as? AatoAccessibilityService)?.onLiveSessionEnded()
+                    }
                 }
             }
         }
@@ -4057,7 +4300,7 @@ class AatoOverlayController(
         if (clean.isEmpty()) return false
         if (clean.length > 52) return true
         if (clean.contains('\n')) return true
-        if (clean.contains("**") || clean.contains("`") || clean.startsWith("- ") || clean.startsWith("* ") || clean.startsWith("#")) return true
+        if (MarkdownParser.hasRichMarkdown(clean)) return true
         return title.equals("Done", ignoreCase = true) && clean.length > 30
     }
 
@@ -4108,7 +4351,7 @@ class AatoOverlayController(
         headerRow.addView(dot, LinearLayout.LayoutParams(px(8), px(8)).apply { marginEnd = px(9) })
 
         val titleView = TextView(service).apply {
-            text = displayTitle
+            text = AndroidMarkdownFormatter.formatOverlayInline(displayTitle, toMarkdownColors(t))
             setTextColor(t.ink)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -4181,11 +4424,15 @@ class AatoOverlayController(
                 isVerticalScrollBarEnabled = true
                 overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             }
-            val bodyView = TextView(service).apply {
-                text = formatOverlayMarkdown(cleanBody, t)
-                setTextColor(t.ink)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setLineSpacing(px(3).toFloat(), 1f)
+            val bodyView = AndroidMarkdownFormatter.buildOverlayMarkdownView(
+                ctx = service,
+                raw = cleanBody,
+                colors = toMarkdownColors(t),
+                dp = dp,
+                hairlinePx = hairlinePx,
+                textSizeSp = 14f,
+                onLinkOpened = { dismissCompletionBanner(immediate = false) },
+            ).apply {
                 setPadding(0, px(8), px(4), px(2))
             }
             scroll.addView(bodyView)
@@ -4329,7 +4576,7 @@ class AatoOverlayController(
         val col = LinearLayout(service).apply { orientation = LinearLayout.VERTICAL }
         col.addView(
             TextView(service).apply {
-                text = title.ifBlank { "Done" }
+                text = AndroidMarkdownFormatter.formatOverlayInline(title.ifBlank { "Done" }, toMarkdownColors(t))
                 setTextColor(t.ink)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -4339,7 +4586,7 @@ class AatoOverlayController(
         )
         col.addView(
             TextView(service).apply {
-                text = body.replace('\n', ' ').ifBlank { "Tap to read" }
+                text = MarkdownParser.toPlainSummary(body, 140).ifBlank { "Tap to read" }
                 setTextColor(t.subInk)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 maxLines = 2
@@ -4525,62 +4772,19 @@ class AatoOverlayController(
 
     private fun px(v: Int): Int = (v * dp).toInt()
 
-    /** Lightweight Markdown formatter (headings, bullets, **bold**, `code`) matching Compose RichBodyText inside native overlays. */
-    private fun formatOverlayMarkdown(raw: String, t: OverlayPalette): CharSequence {
-        val sb = SpannableStringBuilder()
-        val lines = raw.trimEnd().lines()
-        lines.forEachIndexed { lineIdx, line ->
-            if (lineIdx > 0) sb.append('\n')
-            val trimmed = line.trimStart()
-            when {
-                trimmed.startsWith("### ") || trimmed.startsWith("## ") || trimmed.startsWith("# ") -> {
-                    val text = trimmed.dropWhile { it == '#' }.trimStart()
-                    val start = sb.length
-                    appendInlineOverlayMarkdown(sb, text, t)
-                    sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(t.ink), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
-                    val bStart = sb.length
-                    sb.append("•  ")
-                    sb.setSpan(ForegroundColorSpan(t.subInk), bStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    appendInlineOverlayMarkdown(sb, trimmed.drop(2), t)
-                }
-                else -> appendInlineOverlayMarkdown(sb, line, t)
-            }
-        }
-        return sb
-    }
-
-    private fun appendInlineOverlayMarkdown(sb: SpannableStringBuilder, text: String, t: OverlayPalette) {
-        var i = 0
-        while (i < text.length) {
-            if (i + 1 < text.length && text[i] == '*' && text[i + 1] == '*') {
-                val end = text.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    val start = sb.length
-                    sb.append(text.substring(i + 2, end))
-                    sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(t.ink), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    i = end + 2
-                    continue
-                }
-            }
-            if (text[i] == '`') {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    val start = sb.length
-                    sb.append(text.substring(i + 1, end))
-                    sb.setSpan(TypefaceSpan("monospace"), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(ForegroundColorSpan(t.ink), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    i = end + 1
-                    continue
-                }
-            }
-            sb.append(text[i])
-            i++
-        }
-    }
+    private fun toMarkdownColors(t: OverlayPalette): AndroidMarkdownFormatter.StyleColors =
+        AndroidMarkdownFormatter.StyleColors(
+            ink = t.ink,
+            subInk = t.subInk,
+            muted = t.muted,
+            link = if (t.isDark) t.emerald else t.blue,
+            codeBg = t.surfaceRaised,
+            codeSurface = t.codeSurface,
+            surface = t.surface,
+            surfaceRaised = t.surfaceRaised,
+            surfaceBorder = t.surfaceBorder,
+            emerald = t.emerald,
+        )
 
     // -------------------------------------------------------------------------
     // Architectural Native Canvas Views (Zero-Allocation onDraw)

@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Looper
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.quicksettings.TileService
@@ -45,9 +46,12 @@ import page.sharath.aato.ui.ResumeControlActivity
  */
 object AatoControlManager {
     private const val TAG = "AatoControlManager"
-    const val CHANNEL_BANKING_PAUSED = "aato_banking_paused_v2"
+    const val CHANNEL_BANKING_PAUSED = "aato_banking_paused_v3"
+    const val CHANNEL_BANKING_PROMPT = "aato_banking_live_prompt_v1"
     private const val LEGACY_CHANNEL_BANKING_PAUSED = "aato_banking_paused"
+    private const val LEGACY_CHANNEL_BANKING_PAUSED_V2 = "aato_banking_paused_v2"
     private const val NOTIF_PAUSED_ID = 4190
+    private const val NOTIF_LIVE_BANKING_PROMPT_ID = 4195
     private const val SECURE_ENABLED_NOTIF_LISTENERS = "enabled_notification_listeners"
 
     private val lock = Any()
@@ -233,35 +237,73 @@ object AatoControlManager {
     }
 
     /**
-     * Opens Android's Accessibility Settings with `:settings:fragment_args_key` deep-link extras
-     * so Pixel/AOSP/OneUI jump straight to & highlight "Aato Control".
+     * Builds the Accessibility Settings deep-link intent with `:settings:fragment_args_key` and
+     * `:settings:show_fragment_args` set to `ComponentName.flattenToString()` so AOSP / Pixel /
+     * OneUI scroll straight to and highlight "Aato Control". Uses `FLAG_ACTIVITY_CLEAR_TASK` so a
+     * stale Settings page in recents never swallows the highlight deep-link.
      */
-    fun openAccessibilitySettingsForAato(ctx: Context) {
-        ensureAccessibilityComponentEnabled(ctx)
-        val key = "${ctx.packageName}/${AatoAccessibilityService::class.java.name}"
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(":settings:fragment_args_key", key)
-            putExtra(
-                ":settings:show_fragment_args",
-                Bundle().apply { putString(":settings:fragment_args_key", key) },
-            )
+    fun buildAccessibilitySettingsIntent(ctx: Context): Intent {
+        val key = a11yComponent(ctx).flattenToString()
+        val args = Bundle().apply {
+            putString(":settings:fragment_args_key", key)
         }
-        runCatching { ctx.startActivity(intent) }
+        return Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            putExtra(":settings:fragment_args_key", key)
+            putExtra(":settings:show_fragment_args", args)
+        }
     }
 
-    fun openNotificationListenerSettingsForAato(ctx: Context) {
-        ensureNotificationComponentEnabled(ctx)
-        val key = "${ctx.packageName}/${AatoNotificationListener::class.java.name}"
-        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(":settings:fragment_args_key", key)
-            putExtra(
-                ":settings:show_fragment_args",
-                Bundle().apply { putString(":settings:fragment_args_key", key) },
-            )
+    /**
+     * Opens Android's Accessibility Settings with `:settings:fragment_args_key` deep-link extras
+     * so Pixel/AOSP/OneUI jump straight to & highlight "Aato Control".
+     *
+     * When Deep Banking Shield previously hid `AatoAccessibilityService`, waits for
+     * `AccessibilityManagerService` to refresh its installed-service cache BEFORE launching
+     * Settings so the highlight lookup never races against an empty entry.
+     */
+    fun openAccessibilitySettingsForAato(ctx: Context, waitForAms: Boolean = true) {
+        val appCtx = ctx.applicationContext
+        val startCtx = if (ctx is android.app.Activity) ctx else appCtx
+        val needsWait = waitForAms && !isAccessibilityComponentEnabled(appCtx)
+        if (needsWait && Looper.myLooper() == Looper.getMainLooper()) {
+            ensureAccessibilityComponentEnabled(appCtx, waitForAms = false)
+            Thread {
+                ensureAccessibilityComponentEnabled(appCtx, waitForAms = true)
+                runCatching { startCtx.startActivity(buildAccessibilitySettingsIntent(appCtx)) }
+                    .onFailure { Log.w(TAG, "Failed to open Accessibility Settings", it) }
+            }.start()
+            return
         }
-        runCatching { ctx.startActivity(intent) }
+        ensureAccessibilityComponentEnabled(appCtx, waitForAms = needsWait)
+        runCatching { startCtx.startActivity(buildAccessibilitySettingsIntent(appCtx)) }
+            .onFailure { Log.w(TAG, "Failed to open Accessibility Settings", it) }
+    }
+
+    fun openNotificationListenerSettingsForAato(ctx: Context, waitForPm: Boolean = true) {
+        val appCtx = ctx.applicationContext
+        val key = notifComponent(appCtx).flattenToString()
+        val buildIntent = {
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                putExtra(":settings:fragment_args_key", key)
+                putExtra(
+                    ":settings:show_fragment_args",
+                    Bundle().apply { putString(":settings:fragment_args_key", key) },
+                )
+            }
+        }
+        val needsWait = waitForPm && !isNotificationComponentEnabled(appCtx)
+        if (needsWait && Looper.myLooper() == Looper.getMainLooper()) {
+            ensureNotificationComponentEnabled(appCtx, waitForPm = false)
+            Thread {
+                ensureNotificationComponentEnabled(appCtx, waitForPm = true)
+                runCatching { appCtx.startActivity(buildIntent()) }
+            }.start()
+            return
+        }
+        ensureNotificationComponentEnabled(appCtx, waitForPm = needsWait)
+        runCatching { appCtx.startActivity(buildIntent()) }
     }
 
     fun isProtectedBankingApp(ctx: Context, packageName: String, appLabel: String = ""): Boolean {
@@ -450,63 +492,73 @@ object AatoControlManager {
         val prefs = AatoApp.instance.prefs
         if (prefs.onDemandControlEnabled && hasSecureSettingsPermission(ctx)) {
             disableService(ctx, disableComponent = prefs.deepBankingShieldEnabled)
+        } else {
+            AatoAccessibilityService.instance?.onLiveSessionEnded()
         }
     }
 
     /**
      * Pauses ALL sensitive Aato background surfaces immediately for banking apps (works both
      * with and without ADB):
-     * - Stops active agent run if running
+     * - Stops active agent run and live voice if running
      * - Disables `AatoAccessibilityService` (+ PackageManager component when Deep Shield is on)
      * - Unbinds & disables `AatoNotificationListener` when enabled
-     * - Posts a clean 1-tap Resume notification
+     * - Posts a prominent 1-tap Re-enable notification that jumps straight to & highlights Aato Control
      */
     fun pauseForBanking(ctx: Context, reasonAppLabel: String? = null, postNotification: Boolean = true): Boolean {
+        val appCtx = ctx.applicationContext
         val app = AatoApp.instance
+        cancelLiveBankingPromptNotification(appCtx)
         if (app.liveState.value.running) {
-            AatoAgentService.stopActiveRun(ctx)
+            AatoAgentService.stopActiveRun(appCtx)
         }
         app.prefs.bankingPausedByUser = true
         app.prefs.bankingPausedReasonApp = reasonAppLabel.orEmpty()
         val deep = app.prefs.deepBankingShieldEnabled
-        val disabled = disableService(ctx, disableComponent = deep)
+        val disabled = disableService(appCtx, disableComponent = deep)
         if (app.prefs.pauseNotificationsInBankingSafe) {
-            pauseNotificationListener(ctx, disableComponent = deep)
+            pauseNotificationListener(appCtx, disableComponent = deep)
         }
         if (postNotification) {
-            postPausedNotification(ctx, reasonAppLabel)
+            postPausedNotification(appCtx, reasonAppLabel)
         }
-        requestTileRefresh(ctx)
+        requestTileRefresh(appCtx)
         return disabled
     }
 
     /**
      * Resumes Screen Control & Notification Listener from Banking Safe pause.
-     * Re-enables components first, then immediately restores bindings via `WRITE_SECURE_SETTINGS`
-     * if granted, or deep-links straight to Aato Control in Android Accessibility Settings.
+     * Re-enables components and waits for AccessibilityManagerService first, then immediately
+     * restores bindings via `WRITE_SECURE_SETTINGS` if granted, or deep-links straight to &
+     * highlights Aato Control in Android Accessibility Settings.
      */
     fun resumeControl(ctx: Context): Boolean {
-        AatoApp.instance.prefs.bankingPausedByUser = false
-        AatoApp.instance.prefs.bankingPausedReasonApp = ""
-        ensureAccessibilityComponentEnabled(ctx)
-        resumeNotificationListener(ctx)
-        if (hasSecureSettingsPermission(ctx)) {
-            val ok = enableServiceViaSecureSettings(ctx)
-            if (ok) cancelPausedNotification(ctx)
-            requestTileRefresh(ctx)
+        val appCtx = ctx.applicationContext
+        ensureAccessibilityComponentEnabled(appCtx, waitForAms = true)
+        resumeNotificationListener(appCtx)
+        if (hasSecureSettingsPermission(appCtx)) {
+            val ok = enableServiceViaSecureSettings(appCtx)
+            if (ok) {
+                AatoApp.instance.prefs.bankingPausedByUser = false
+                AatoApp.instance.prefs.bankingPausedReasonApp = ""
+                cancelPausedNotification(appCtx)
+            }
+            requestTileRefresh(appCtx)
             return ok
         }
-        // Keep the paused notification until onServiceConnected() confirms Aato Control is back on
-        openAccessibilitySettingsForAato(ctx)
-        requestTileRefresh(ctx)
+        // Keep bankingPausedByUser = true and keep the paused notification visible until
+        // onServiceConnected() confirms the user actually toggled Aato Control back on.
+        openAccessibilitySettingsForAato(ctx, waitForAms = false)
+        requestTileRefresh(appCtx)
         return false
     }
 
     fun onServiceConnected(ctx: Context) {
+        val appCtx = ctx.applicationContext
         AatoApp.instance.prefs.bankingPausedByUser = false
         AatoApp.instance.prefs.bankingPausedReasonApp = ""
-        cancelPausedNotification(ctx)
-        requestTileRefresh(ctx)
+        cancelPausedNotification(appCtx)
+        requestTileRefresh(appCtx)
     }
 
     fun onServiceDisconnected(ctx: Context) {
@@ -522,66 +574,131 @@ object AatoControlManager {
 
     fun cancelPausedNotification(ctx: Context) {
         runCatching {
-            ctx.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_PAUSED_ID)
+            ctx.applicationContext.getSystemService(NotificationManager::class.java)?.cancel(NOTIF_PAUSED_ID)
         }
     }
 
-    private fun postPausedNotification(ctx: Context, reasonAppLabel: String?) {
-        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
-        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_BANKING_PAUSED) }
+    fun postLiveBankingPromptNotification(ctx: Context, appLabel: String) {
+        val appCtx = ctx.applicationContext
+        val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
-            CHANNEL_BANKING_PAUSED,
-            "Screen Control paused",
-            NotificationManager.IMPORTANCE_DEFAULT,
+            CHANNEL_BANKING_PROMPT,
+            "Banking app live option",
+            NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Quick 1-tap shortcut to turn Aato Screen Control back on after banking."
+            description = "Offers a 1-tap option to turn off Aato when you open a banking app while live."
             setSound(null, null)
             enableVibration(false)
             setShowBadge(false)
         }
         nm.createNotificationChannel(channel)
 
-        // Direct Activity PendingIntent so Android 15/16 never blocks Accessibility Settings launch
+        val cleanLabel = appLabel.trim().ifBlank { "Banking app" }
+        val pausePi = PendingIntent.getBroadcast(
+            appCtx,
+            4196,
+            Intent(appCtx, AatoActionReceiver::class.java)
+                .setAction(AatoActionReceiver.ACTION_PAUSE_FOR_BANKING)
+                .putExtra(AatoActionReceiver.EXTRA_APP_LABEL, cleanLabel),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val dismissPi = PendingIntent.getBroadcast(
+            appCtx,
+            4197,
+            Intent(appCtx, AatoActionReceiver::class.java)
+                .setAction(AatoActionReceiver.ACTION_DISMISS_LIVE_BANKING_PROMPT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val notif = NotificationCompat.Builder(appCtx, CHANNEL_BANKING_PROMPT)
+            .setSmallIcon(R.drawable.ic_aato_notification)
+            .setColor(0xFFF59E0B.toInt())
+            .setContentTitle("$cleanLabel detected · Aato is live")
+            .setContentText("Tap Turn off to pause Screen Control for banking")
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setGroup("aato_banking_prompt_standalone")
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pausePi)
+            .addAction(0, "Turn off", pausePi)
+            .addAction(0, "Keep on", dismissPi)
+            .build()
+
+        runCatching { nm.notify(NOTIF_LIVE_BANKING_PROMPT_ID, notif) }
+    }
+
+    fun cancelLiveBankingPromptNotification(ctx: Context) {
+        runCatching {
+            ctx.applicationContext.getSystemService(NotificationManager::class.java)
+                ?.cancel(NOTIF_LIVE_BANKING_PROMPT_ID)
+        }
+    }
+
+    private fun postPausedNotification(ctx: Context, reasonAppLabel: String?) {
+        val appCtx = ctx.applicationContext
+        val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+        if (!NotificationManagerCompat.from(appCtx).areNotificationsEnabled()) {
+            Log.w(TAG, "Cannot post paused notification: app notifications are disabled by user")
+        }
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_BANKING_PAUSED) }
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_BANKING_PAUSED_V2) }
+        val channel = NotificationChannel(
+            CHANNEL_BANKING_PAUSED,
+            "Screen Control paused",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Quick 1-tap shortcut to jump straight to Aato Control and turn it back on after banking."
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+
+        // Direct Activity PendingIntent so Android 12–16 never blocks Accessibility Settings launch
         val resumePi = PendingIntent.getActivity(
-            ctx,
+            appCtx,
             4191,
-            Intent(ctx, ResumeControlActivity::class.java)
+            Intent(appCtx, ResumeControlActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
         val dismissPi = PendingIntent.getBroadcast(
-            ctx,
+            appCtx,
             4192,
-            Intent(ctx, AatoActionReceiver::class.java)
+            Intent(appCtx, AatoActionReceiver::class.java)
                 .setAction(AatoActionReceiver.ACTION_DISMISS_PAUSED_NOTIF),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val canAutoResume = hasSecureSettingsPermission(ctx)
+        val canAutoResume = hasSecureSettingsPermission(appCtx)
         val title = if (!reasonAppLabel.isNullOrBlank()) {
-            "Control paused for $reasonAppLabel"
+            "Aato paused for $reasonAppLabel"
         } else {
-            "Screen Control paused"
+            "Aato Screen Control paused"
         }
         val body = if (canAutoResume) {
-            "Safe for banking apps · Tap to turn Control right back on"
+            "Tap to turn Aato Control right back on"
         } else {
-            "Safe for banking apps · Tap to jump straight to Aato Control"
+            "Tap to open & highlight Aato Control in Settings"
         }
 
-        val notif = NotificationCompat.Builder(ctx, CHANNEL_BANKING_PAUSED)
+        val notif = NotificationCompat.Builder(appCtx, CHANNEL_BANKING_PAUSED)
             .setSmallIcon(R.drawable.ic_aato_notification)
             .setColor(0xFF34D399.toInt())
             .setContentTitle(title)
             .setContentText(body)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setGroup("aato_banking_paused_standalone")
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setAutoCancel(canAutoResume)
             .setContentIntent(resumePi)
-            .addAction(0, if (canAutoResume) "Turn Control on" else "Turn back on", resumePi)
+            .addAction(0, if (canAutoResume) "Turn back on" else "Re-enable", resumePi)
             .addAction(0, "Dismiss", dismissPi)
             .build()
 

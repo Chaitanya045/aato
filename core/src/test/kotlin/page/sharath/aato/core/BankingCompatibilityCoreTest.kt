@@ -114,4 +114,81 @@ class BankingCompatibilityCoreTest {
             ),
         )
     }
+
+    @Test
+    fun bankingGuardPolicyAutoPausesWhenIdleAndOffersOptionWhenLive() {
+        val bank = "com.emiratesnbd.android"
+
+        // 1. Idle + auto-pause ON -> AUTO_PAUSE
+        val idleAutoPause = BankingGuardPolicy.evaluate(
+            packageName = bank,
+            isProtectedBankingApp = true,
+            isLiveSession = false,
+            autoPauseEnabled = true,
+            hideOverlayEnabled = true,
+        )
+        assertEquals(BankingGuardPolicy.Action.AUTO_PAUSE, idleAutoPause.action)
+        assertTrue(idleAutoPause.shouldHideIdleOverlay)
+        assertFalse(idleAutoPause.shouldShowLivePrompt)
+
+        // 2. Live + banking app -> OFFER_LIVE_PAUSE (never silently kills live session!)
+        val liveOffer = BankingGuardPolicy.evaluate(
+            packageName = bank,
+            isProtectedBankingApp = true,
+            isLiveSession = true,
+            autoPauseEnabled = true,
+            hideOverlayEnabled = true,
+        )
+        assertEquals(BankingGuardPolicy.Action.OFFER_LIVE_PAUSE, liveOffer.action)
+        assertTrue(liveOffer.shouldShowLivePrompt)
+        assertFalse(liveOffer.shouldClearDismissal)
+
+        // 3. Live + dismissed for this exact banking app -> respects dismissal
+        val liveDismissed = BankingGuardPolicy.evaluate(
+            packageName = bank,
+            isProtectedBankingApp = true,
+            isLiveSession = true,
+            autoPauseEnabled = true,
+            hideOverlayEnabled = true,
+            dismissedForPackage = bank,
+        )
+        assertEquals(BankingGuardPolicy.Action.KEEP_LIVE_DISMISSED, liveDismissed.action)
+        assertFalse(liveDismissed.shouldShowLivePrompt)
+
+        // 4. Transitioning Live -> Idle on banking app without dismissal -> AUTO_PAUSE
+        val endedLive = BankingGuardPolicy.evaluate(
+            packageName = bank,
+            isProtectedBankingApp = true,
+            isLiveSession = false,
+            autoPauseEnabled = true,
+            hideOverlayEnabled = true,
+            dismissedForPackage = null,
+        )
+        assertEquals(BankingGuardPolicy.Action.AUTO_PAUSE, endedLive.action)
+
+        // 5. Leaving banking app -> CLEAR resets dismissal
+        val leftBank = BankingGuardPolicy.evaluate(
+            packageName = "com.whatsapp",
+            isProtectedBankingApp = false,
+            isLiveSession = true,
+            autoPauseEnabled = true,
+            hideOverlayEnabled = true,
+            dismissedForPackage = bank,
+        )
+        assertEquals(BankingGuardPolicy.Action.CLEAR, leftBank.action)
+        assertTrue(leftBank.shouldClearDismissal)
+        assertFalse(leftBank.shouldShowLivePrompt)
+
+        // 6. Idle + auto-pause OFF + hideOverlay ON -> HIDE_IDLE_OVERLAY only
+        val idleHideOnly = BankingGuardPolicy.evaluate(
+            packageName = bank,
+            isProtectedBankingApp = true,
+            isLiveSession = false,
+            autoPauseEnabled = false,
+            hideOverlayEnabled = true,
+        )
+        assertEquals(BankingGuardPolicy.Action.HIDE_IDLE_OVERLAY, idleHideOnly.action)
+        assertTrue(idleHideOnly.shouldHideIdleOverlay)
+        assertFalse(idleHideOnly.shouldShowLivePrompt)
+    }
 }

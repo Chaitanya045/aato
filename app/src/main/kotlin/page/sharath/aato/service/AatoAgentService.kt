@@ -25,6 +25,7 @@ import page.sharath.aato.core.ProviderClient
 import page.sharath.aato.data.StreamStore
 import page.sharath.aato.driver.AndroidShellSandbox
 import page.sharath.aato.driver.AndroidSurfaceDriver
+import page.sharath.aato.ui.AndroidMarkdownFormatter
 import page.sharath.aato.ui.MainActivity
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -227,23 +228,21 @@ class AatoAgentService : Service() {
                 .filter { it.kind != StreamStore.Kind.WHISPER }
                 .takeLast(5)
             if (recent.isEmpty()) {
-                val msg = when {
-                    fallbackTitle.isNotBlank() && fallbackBody.isNotBlank() && fallbackTitle != "Done" ->
-                        "$fallbackTitle\n$fallbackBody"
-                    else -> fallbackBody.ifBlank { fallbackTitle.ifBlank { "Aato" } }
-                }
+                val msg = AndroidMarkdownFormatter.formatNotificationMessage(
+                    title = fallbackTitle,
+                    body = fallbackBody.ifBlank { fallbackTitle.ifBlank { "Aato" } },
+                )
                 style.addMessage(msg, System.currentTimeMillis(), aatoPerson)
             } else {
                 for (entry in recent) {
                     val sender = if (entry.kind == StreamStore.Kind.USER) userPerson else aatoPerson
-                    val text = when {
-                        entry.kind == StreamStore.Kind.USER -> entry.body
-                        entry.title.isNotBlank() && entry.body.isNotBlank() && entry.title != "Done" ->
-                            "${entry.title}\n${entry.body}"
-                        else -> entry.body.ifBlank { entry.title }
-                    }.trim()
-                    if (text.isNotEmpty()) {
-                        style.addMessage(text, entry.timestampMs, sender)
+                    val formatted: CharSequence = if (entry.kind == StreamStore.Kind.USER) {
+                        entry.body.trim()
+                    } else {
+                        AndroidMarkdownFormatter.formatNotificationMessage(entry.title, entry.body)
+                    }
+                    if (formatted.isNotBlank()) {
+                        style.addMessage(formatted, entry.timestampMs, sender)
                     }
                 }
             }
@@ -933,11 +932,13 @@ class AatoAgentService : Service() {
             !MainActivity.isForeground
         val channelId = if (overlayWillHandleOnScreen) CHANNEL_UPDATES else CHANNEL_NEEDS_YOU
 
+        val cleanTitle = AndroidMarkdownFormatter.formatNotificationInline(title.ifBlank { "Needs you" })
+        val previewBody = AndroidMarkdownFormatter.formatNotificationPreview(body)
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_aato_notification)
             .setColor(0xFFFBBF24.toInt())
-            .setContentTitle(title.ifBlank { "Needs you" })
-            .setContentText(body)
+            .setContentTitle(cleanTitle)
+            .setContentText(previewBody)
             .setStyle(buildMessagingStyle(this, chatId, title.ifBlank { "Needs you" }, body))
             .setPriority(if (overlayWillHandleOnScreen) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
             .setWhen(System.currentTimeMillis())
@@ -972,11 +973,13 @@ class AatoAgentService : Service() {
     private fun postUpdateNotification(chatId: String, title: String, body: String) {
         val notifId = chatNotifId(chatId)
         val openPi = openChatPendingIntentStatic(this, chatId, notifId)
+        val cleanTitle = AndroidMarkdownFormatter.formatNotificationInline(title.ifBlank { "Aato" })
+        val previewBody = AndroidMarkdownFormatter.formatNotificationPreview(body)
         val n = NotificationCompat.Builder(this, CHANNEL_UPDATES)
             .setSmallIcon(R.drawable.ic_aato_notification)
             .setColor(0xFF34D399.toInt())
-            .setContentTitle(title.ifBlank { "Aato" })
-            .setContentText(body)
+            .setContentTitle(cleanTitle)
+            .setContentText(previewBody)
             .setStyle(buildMessagingStyle(this, chatId, title.ifBlank { "Aato" }, body))
             .setWhen(System.currentTimeMillis())
             .setShowWhen(true)

@@ -53,21 +53,13 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import page.sharath.aato.core.MarkdownBlock
+import page.sharath.aato.core.MarkdownInline
+import page.sharath.aato.core.MarkdownParser
 import page.sharath.aato.ui.theme.AatoColors
 import page.sharath.aato.ui.theme.TABULAR_NUMS
 
 private const val STREAM_CARET_ID = "aato_stream_caret"
-
-sealed interface MarkdownBlock {
-    data class Heading(val level: Int, val text: String) : MarkdownBlock
-    data class Paragraph(val text: String) : MarkdownBlock
-    data class BulletItem(val text: String, val indentLevel: Int = 0) : MarkdownBlock
-    data class NumberedItem(val number: String, val text: String, val indentLevel: Int = 0) : MarkdownBlock
-    data class CodeBlock(val language: String, val code: String) : MarkdownBlock
-    data class Quote(val text: String) : MarkdownBlock
-    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
-    data object Divider : MarkdownBlock
-}
 
 /**
  * Bruv-caliber block-level Markdown renderer with hanging-indent lists, recessed copyable code cards,
@@ -539,155 +531,10 @@ private fun MarkdownTableCard(
 }
 
 // ---------------------------------------------------------------------------
-// Block-Level Markdown Parser
+// Block & Inline Markdown Delegation (powered by :core MarkdownParser)
 // ---------------------------------------------------------------------------
 
-private val NUMBERED_ITEM_REGEX = Regex("^(\\d+)[.)]\\s+(.*)$")
-private val TABLE_SEP_REGEX = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+(\\s*:?-+:?\\s*)?\\|?$")
-private val DIVIDER_REGEX = Regex("^([-*_])(\\s*\\1){2,}$")
-private val HEADING_REGEX = Regex("^(#{1,4})\\s+(.*)$")
-private val BARE_URL_REGEX = Regex("https?://[^\\s<>()\\[\\]\"']+")
-
-fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
-    if (raw.isEmpty()) return emptyList()
-    val lines = raw.replace("\r\n", "\n").split("\n")
-    val blocks = mutableListOf<MarkdownBlock>()
-    val paragraphLines = mutableListOf<String>()
-
-    fun flushParagraph() {
-        if (paragraphLines.isNotEmpty()) {
-            blocks += MarkdownBlock.Paragraph(paragraphLines.joinToString("\n"))
-            paragraphLines.clear()
-        }
-    }
-
-    var i = 0
-    val n = lines.size
-    while (i < n) {
-        val line = lines[i]
-        val trimmed = line.trim()
-
-        // Blank line separates blocks
-        if (trimmed.isEmpty()) {
-            flushParagraph()
-            i++
-            continue
-        }
-
-        // Fenced code block (supports unclosed fence while streaming)
-        if (trimmed.startsWith("```")) {
-            flushParagraph()
-            val lang = trimmed.removePrefix("```").trim()
-            val codeLines = mutableListOf<String>()
-            i++
-            while (i < n && !lines[i].trimStart().startsWith("```")) {
-                codeLines += lines[i]
-                i++
-            }
-            if (i < n && lines[i].trimStart().startsWith("```")) {
-                i++
-            }
-            blocks += MarkdownBlock.CodeBlock(language = lang, code = codeLines.joinToString("\n"))
-            continue
-        }
-
-        // Horizontal divider
-        if (DIVIDER_REGEX.matches(trimmed)) {
-            flushParagraph()
-            blocks += MarkdownBlock.Divider
-            i++
-            continue
-        }
-
-        // Heading (#, ##, ###, ####)
-        val headingMatch = HEADING_REGEX.matchEntire(trimmed)
-        if (headingMatch != null) {
-            flushParagraph()
-            blocks += MarkdownBlock.Heading(
-                level = headingMatch.groupValues[1].length,
-                text = headingMatch.groupValues[2].trim(),
-            )
-            i++
-            continue
-        }
-
-        // Markdown pipe table (header row + separator row)
-        if (trimmed.contains('|') && i + 1 < n && TABLE_SEP_REGEX.matches(lines[i + 1].trim())) {
-            flushParagraph()
-            val headers = splitTableRow(trimmed)
-            i += 2
-            val rows = mutableListOf<List<String>>()
-            while (i < n) {
-                val rowTrim = lines[i].trim()
-                if (rowTrim.isEmpty() || !rowTrim.contains('|')) break
-                rows += splitTableRow(rowTrim)
-                i++
-            }
-            blocks += MarkdownBlock.Table(headers = headers, rows = rows)
-            continue
-        }
-
-        // Blockquote (merges consecutive `> ` lines)
-        if (trimmed.startsWith(">")) {
-            flushParagraph()
-            val quoteLines = mutableListOf<String>()
-            while (i < n) {
-                val qt = lines[i].trimStart()
-                if (!qt.startsWith(">")) break
-                quoteLines += qt.removePrefix(">").removePrefix(" ")
-                i++
-            }
-            blocks += MarkdownBlock.Quote(quoteLines.joinToString("\n").trim())
-            continue
-        }
-
-        // Bullet list item (`- `, `* `, `• `)
-        val leadingSpaces = line.indexOfFirst { it != ' ' }.let { if (it < 0) 0 else it }
-        val indentLevel = (leadingSpaces / 2).coerceAtMost(3)
-        val trimmedStart = line.trimStart()
-        val bulletText = when {
-            trimmedStart.startsWith("- ") -> trimmedStart.removePrefix("- ")
-            trimmedStart.startsWith("* ") -> trimmedStart.removePrefix("* ")
-            trimmedStart.startsWith("• ") -> trimmedStart.removePrefix("• ")
-            else -> null
-        }
-        if (bulletText != null) {
-            flushParagraph()
-            blocks += MarkdownBlock.BulletItem(text = bulletText, indentLevel = indentLevel)
-            i++
-            continue
-        }
-
-        // Numbered list item (`1. `, `2) `)
-        val numberedMatch = NUMBERED_ITEM_REGEX.matchEntire(trimmedStart)
-        if (numberedMatch != null) {
-            flushParagraph()
-            blocks += MarkdownBlock.NumberedItem(
-                number = numberedMatch.groupValues[1],
-                text = numberedMatch.groupValues[2],
-                indentLevel = indentLevel,
-            )
-            i++
-            continue
-        }
-
-        // Regular prose line
-        paragraphLines += line
-        i++
-    }
-
-    flushParagraph()
-    return blocks
-}
-
-private fun splitTableRow(row: String): List<String> {
-    val clean = row.trim().removePrefix("|").removeSuffix("|")
-    return clean.split('|').map { it.trim() }
-}
-
-// ---------------------------------------------------------------------------
-// Inline Markdown Parser with Real Clickable `LinkAnnotation.Url`
-// ---------------------------------------------------------------------------
+fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> = MarkdownParser.parseBlocks(raw)
 
 private fun buildInlineMarkdown(
     raw: String,
@@ -696,14 +543,19 @@ private fun buildInlineMarkdown(
     codeBg: Color,
     appendCaret: Boolean,
 ): AnnotatedString = buildAnnotatedString {
-    appendInlineSpans(raw = raw, inkColor = inkColor, linkColor = linkColor, codeBg = codeBg)
+    appendInlineTokens(
+        tokens = MarkdownParser.parseInline(raw),
+        inkColor = inkColor,
+        linkColor = linkColor,
+        codeBg = codeBg,
+    )
     if (appendCaret) {
         appendInlineContent(STREAM_CARET_ID, " ")
     }
 }
 
-private fun AnnotatedString.Builder.appendInlineSpans(
-    raw: String,
+private fun AnnotatedString.Builder.appendInlineTokens(
+    tokens: List<MarkdownInline>,
     inkColor: Color,
     linkColor: Color,
     codeBg: Color,
@@ -715,53 +567,30 @@ private fun AnnotatedString.Builder.appendInlineSpans(
         ),
     )
 
-    var i = 0
-    val n = raw.length
-    while (i < n) {
-        // 1. Markdown link: [label](url)
-        if (raw[i] == '[') {
-            val closeBracket = raw.indexOf("](", i + 1)
-            val closeParen = if (closeBracket > i + 1) raw.indexOf(')', closeBracket + 2) else -1
-            if (closeBracket > i + 1 && closeParen > closeBracket + 2) {
-                val label = raw.substring(i + 1, closeBracket)
-                val url = raw.substring(closeBracket + 2, closeParen).trim()
-                if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
-                    pushLink(LinkAnnotation.Url(url = url, styles = linkStyles))
-                    append(label)
-                    pop()
-                } else {
-                    pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    append(label)
-                    pop()
-                }
-                i = closeParen + 1
-                continue
-            }
-        }
-
-        // 2. Bare URL: https://... or http://...
-        if ((raw[i] == 'h' || raw[i] == 'H') &&
-            (raw.regionMatches(i, "https://", 0, 8, ignoreCase = true) ||
-                raw.regionMatches(i, "http://", 0, 7, ignoreCase = true))
-        ) {
-            val match = BARE_URL_REGEX.find(raw, i)
-            if (match != null && match.range.first == i) {
-                var url = match.value
-                while (url.length > 8 && url.last() in charArrayOf('.', ',', ';', ':', '!', '?')) {
-                    url = url.dropLast(1)
-                }
-                pushLink(LinkAnnotation.Url(url = url, styles = linkStyles))
-                append(url)
+    for (tok in tokens) {
+        when (tok) {
+            is MarkdownInline.Text -> append(tok.text)
+            is MarkdownInline.Bold -> {
+                pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = inkColor))
+                appendInlineTokens(tok.children, inkColor, linkColor, codeBg)
                 pop()
-                i += url.length
-                continue
             }
-        }
-
-        // 3. Inline code: `code`
-        if (raw[i] == '`') {
-            val end = raw.indexOf('`', i + 1)
-            if (end > i + 1) {
+            is MarkdownInline.Italic -> {
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                appendInlineTokens(tok.children, inkColor, linkColor, codeBg)
+                pop()
+            }
+            is MarkdownInline.BoldItalic -> {
+                pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic, color = inkColor))
+                appendInlineTokens(tok.children, inkColor, linkColor, codeBg)
+                pop()
+            }
+            is MarkdownInline.Strike -> {
+                pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
+                appendInlineTokens(tok.children, inkColor, linkColor, codeBg)
+                pop()
+            }
+            is MarkdownInline.Code -> {
                 pushStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
@@ -770,51 +599,21 @@ private fun AnnotatedString.Builder.appendInlineSpans(
                         fontSize = 13.sp,
                     ),
                 )
-                append(" ${raw.substring(i + 1, end)} ")
+                append(" ${tok.code} ")
                 pop()
-                i = end + 1
-                continue
+            }
+            is MarkdownInline.Link -> {
+                val url = tok.url
+                if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("mailto:")) {
+                    pushLink(LinkAnnotation.Url(url = url, styles = linkStyles))
+                    if (tok.label.isEmpty()) append(url) else appendInlineTokens(tok.label, inkColor, linkColor, codeBg)
+                    pop()
+                } else {
+                    pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                    if (tok.label.isEmpty()) append(url) else appendInlineTokens(tok.label, inkColor, linkColor, codeBg)
+                    pop()
+                }
             }
         }
-
-        // 4. Bold: **text** or __text__
-        if (i + 1 < n && ((raw[i] == '*' && raw[i + 1] == '*') || (raw[i] == '_' && raw[i + 1] == '_'))) {
-            val delim = if (raw[i] == '*') "**" else "__"
-            val end = raw.indexOf(delim, i + 2)
-            if (end > i + 2) {
-                pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = inkColor))
-                appendInlineSpans(raw.substring(i + 2, end), inkColor, linkColor, codeBg)
-                pop()
-                i = end + 2
-                continue
-            }
-        }
-
-        // 5. Strikethrough: ~~text~~
-        if (i + 1 < n && raw[i] == '~' && raw[i + 1] == '~') {
-            val end = raw.indexOf("~~", i + 2)
-            if (end > i + 2) {
-                pushStyle(SpanStyle(textDecoration = TextDecoration.LineThrough))
-                appendInlineSpans(raw.substring(i + 2, end), inkColor, linkColor, codeBg)
-                pop()
-                i = end + 2
-                continue
-            }
-        }
-
-        // 6. Italic: *text*
-        if (raw[i] == '*' && i + 1 < n && raw[i + 1] != ' ' && raw[i + 1] != '*') {
-            val end = raw.indexOf('*', i + 1)
-            if (end > i + 1 && raw[end - 1] != ' ') {
-                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                append(raw.substring(i + 1, end))
-                pop()
-                i = end + 1
-                continue
-            }
-        }
-
-        append(raw[i])
-        i++
     }
 }

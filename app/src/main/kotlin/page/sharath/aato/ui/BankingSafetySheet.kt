@@ -1,9 +1,17 @@
 package page.sharath.aato.ui
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -96,6 +104,27 @@ fun BankingSafetySheet(
     val liveState by app.liveState.collectAsState()
 
     var hasSecureSettings by remember { mutableStateOf(AatoControlManager.hasSecureSettingsPermission(ctx)) }
+    var notificationsAllowed by remember {
+        mutableStateOf(
+            NotificationManagerCompat.from(ctx).areNotificationsEnabled() &&
+                (Build.VERSION.SDK_INT < 33 ||
+                    ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED),
+        )
+    }
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        notificationsAllowed = granted && NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+    }
+    val ensureNotificationsForBanking: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     var shizukuStatus by remember { mutableStateOf(ShizukuGrantHelper.status(ctx)) }
     var shizukuBusy by remember { mutableStateOf(false) }
     var shizukuFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
@@ -124,6 +153,10 @@ fun BankingSafetySheet(
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasSecureSettings = AatoControlManager.hasSecureSettingsPermission(ctx)
+                notificationsAllowed = NotificationManagerCompat.from(ctx).areNotificationsEnabled() &&
+                    (Build.VERSION.SDK_INT < 33 ||
+                        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED)
                 shizukuStatus = ShizukuGrantHelper.status(ctx)
                 diagRefreshTick++
             }
@@ -303,6 +336,7 @@ fun BankingSafetySheet(
                     .aatoPress(pressedScale = 0.97f, haptic = true) {
                         if (canActivateBankingSafe) {
                             AatoHaptics.confirm(view)
+                            ensureNotificationsForBanking()
                             AatoControlManager.pauseForBanking(ctx)
                         } else {
                             AatoHaptics.tick(view)
@@ -650,13 +684,66 @@ fun BankingSafetySheet(
                 AatoHairlineDivider(startInset = 14.dp)
                 BankingToggleRow(
                     title = "Auto-pause on banking apps",
-                    subtitle = "Automatically enables Banking Safe when you open a protected financial app",
+                    subtitle = "Turns off automatically when idle, or shows a 1-tap Turn off option while live",
                     checked = autoPause,
                     onToggle = {
-                        app.prefs.autoPauseForBankingApps = !autoPause
+                        val next = !autoPause
+                        app.prefs.autoPauseForBankingApps = next
+                        if (next) ensureNotificationsForBanking()
+                        AatoAccessibilityService.instance?.let { svc ->
+                            if (!svc.automationProfileActive) svc.setAutomationProfileActive(false)
+                        }
                     },
                     modifier = Modifier.testTag("aato_toggle_auto_pause_banking"),
                 )
+                if (!notificationsAllowed && (autoPause || pausedByUser)) {
+                    AatoHairlineDivider(startInset = 14.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aatoPress(pressedScale = 0.99f, haptic = true) {
+                                if (Build.VERSION.SDK_INT >= 33 &&
+                                    ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) !=
+                                    PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    runCatching {
+                                        ctx.startActivity(
+                                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                                .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        AatoPulsingDot(color = AatoColors.Amber, pulsing = false, size = 7.dp)
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "Allow re-enable notification",
+                                style = AatoTypography.labelLarge.copy(fontSize = 13.sp),
+                                color = AatoColors.Ink,
+                            )
+                            Text(
+                                text = "Notifications are off — enable them so Aato can show a 1-tap shortcut to turn Screen Control back on",
+                                style = AatoTypography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 15.sp),
+                                color = AatoColors.SubInk,
+                            )
+                        }
+                        Text(
+                            text = "Allow",
+                            style = AatoTypography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = AatoColors.Primary,
+                        )
+                    }
+                }
             }
         }
 

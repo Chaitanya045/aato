@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
-import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import page.sharath.aato.AatoApp
@@ -48,27 +47,17 @@ class AatoBankingTileService : TileService() {
             return
         }
 
-        AatoApp.instance.prefs.bankingPausedByUser = false
-        AatoApp.instance.prefs.bankingPausedReasonApp = ""
-        AatoControlManager.cancelPausedNotification(this)
-        AatoControlManager.ensureAccessibilityComponentEnabled(this)
-        AatoControlManager.resumeNotificationListener(this)
-        val key = "$packageName/${AatoAccessibilityService::class.java.name}"
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            putExtra(":settings:fragment_args_key", key)
-            putExtra(
-                ":settings:show_fragment_args",
-                android.os.Bundle().apply { putString(":settings:fragment_args_key", key) },
-            )
+        // Launch ResumeControlActivity so AMS finishes refreshing before Settings opens & highlights Aato Control
+        val resumeIntent = Intent(this, page.sharath.aato.ui.ResumeControlActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         if (Build.VERSION.SDK_INT >= 34) {
-            val pi = PendingIntent.getActivity(this, 4195, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val pi = PendingIntent.getActivity(this, 4195, resumeIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             startActivityAndCollapse(pi)
         } else {
             @Suppress("DEPRECATION")
             @SuppressLint("StartActivityAndCollapseDeprecated")
-            startActivityAndCollapse(intent)
+            startActivityAndCollapse(resumeIntent)
         }
     }
 

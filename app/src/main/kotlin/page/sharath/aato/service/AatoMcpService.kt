@@ -51,6 +51,7 @@ import page.sharath.aato.core.SurfaceDriver
 import page.sharath.aato.driver.AndroidDataConnectors
 import page.sharath.aato.driver.AndroidShellSandbox
 import page.sharath.aato.driver.AndroidSurfaceDriver
+import page.sharath.aato.ui.AndroidMarkdownFormatter
 import page.sharath.aato.ui.AatoHaptics
 import page.sharath.aato.ui.MainActivity
 import java.net.Inet4Address
@@ -871,7 +872,7 @@ class AatoMcpService : Service() {
             )
             titleCol.addView(
                 TextView(a11y).apply {
-                    text = title
+                    text = AndroidMarkdownFormatter.formatOverlayInline(title, AndroidMarkdownFormatter.DARK_FALLBACK)
                     setTextColor(0xFFF5F5F7.toInt())
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -900,11 +901,12 @@ class AatoMcpService : Service() {
             if (body.isNotBlank()) {
                 card.addView(
                     TextView(a11y).apply {
-                        text = body
+                        text = AndroidMarkdownFormatter.formatOverlaySpannable(body, AndroidMarkdownFormatter.DARK_FALLBACK)
                         setTextColor(0xFFC8C8D4.toInt())
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setLineSpacing(2.5f * dp, 1f)
                         setPadding(0, px(7), 0, px(12))
-                        maxLines = 4
+                        maxLines = 6
                         ellipsize = TextUtils.TruncateAt.END
                     },
                 )
@@ -1068,12 +1070,16 @@ class AatoMcpService : Service() {
         choices: List<String>,
     ) {
         val openPi = openMcpPendingIntent(210)
+        val fallbackBody = body.ifBlank { "A remote agent is waiting for your confirmation." }
+        val cleanTitle = AndroidMarkdownFormatter.formatNotificationInline("Remote MCP · $title")
+        val previewBody = AndroidMarkdownFormatter.formatNotificationPreview(fallbackBody)
+        val styledBody = AndroidMarkdownFormatter.formatForNotification(fallbackBody)
         val builder = NotificationCompat.Builder(this, AatoAgentService.CHANNEL_NEEDS_YOU)
             .setSmallIcon(R.drawable.ic_aato_notification)
             .setColor(0xFFFBBF24.toInt())
-            .setContentTitle("Remote MCP · $title")
-            .setContentText(body.ifBlank { "A remote agent is waiting for your confirmation." })
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body.ifBlank { "A remote agent is waiting for your confirmation." }))
+            .setContentTitle(cleanTitle)
+            .setContentText(previewBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(styledBody))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(openPi)

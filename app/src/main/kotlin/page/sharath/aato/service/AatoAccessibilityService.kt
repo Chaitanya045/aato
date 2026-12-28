@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import page.sharath.aato.AatoApp
+import page.sharath.aato.core.BankingGuardPolicy
 import page.sharath.aato.core.LiveTargetResolver
 import page.sharath.aato.core.MidChainGuard
 import page.sharath.aato.core.PolicyGuard
@@ -105,6 +106,11 @@ class AatoAccessibilityService : AccessibilityService() {
     var automationProfileActive: Boolean = false
         private set
 
+    @Volatile
+    private var bankingPromptDismissedForPkg: String? = null
+
+    private val bankingPauseTriggered = AtomicBoolean(false)
+
     lateinit var overlay: AatoOverlayController
         private set
 
@@ -119,11 +125,16 @@ class AatoAccessibilityService : AccessibilityService() {
             if (::overlay.isInitialized) {
                 overlay.setOnLockscreen(locked)
             }
+            if (!locked) {
+                ui.postDelayed({ evaluateCurrentForeground(forceReevaluate = true) }, 220L)
+            }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        bankingPauseTriggered.set(false)
+        bankingPromptDismissedForPkg = null
         overlay = AatoOverlayController(this) {
             AatoAgentService.stopActiveRun(this)
         }
@@ -158,11 +169,7 @@ class AatoAccessibilityService : AccessibilityService() {
         }
         overlay.setOnLockscreen(AatoControlManager.isDeviceLocked(this))
         overlay.setInOwnApp(page.sharath.aato.ui.MainActivity.isForeground)
-        val curPkg = getCurrentState().packageName
-        if (curPkg.isNotBlank() && curPkg != packageName) {
-            val isBank = AatoControlManager.isProtectedBankingApp(this, curPkg, resolveAppLabel(curPkg))
-            overlay.setInProtectedApp(isBank && AatoApp.instance.prefs.hideOverlayInBankingApps)
-        }
+        evaluateCurrentForeground(forceReevaluate = true)
     }
 
     /**
@@ -173,6 +180,10 @@ class AatoAccessibilityService : AccessibilityService() {
     fun setAutomationProfileActive(active: Boolean) {
         automationProfileActive = active
         val info = serviceInfo ?: return
+        val prefs = AatoApp.instance.prefs
+        val needWindowsIdle = prefs.floatingBubbleEnabled ||
+            prefs.autoPauseForBankingApps ||
+            prefs.hideOverlayInBankingApps
         val desiredFlags = if (active) {
             AccessibilityServiceInfo.DEFAULT or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
@@ -181,7 +192,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
         } else {
             val base = AccessibilityServiceInfo.DEFAULT
-            if (AatoApp.instance.prefs.floatingBubbleEnabled) {
+            if (needWindowsIdle) {
                 base or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
             } else {
                 base
@@ -199,18 +210,147 @@ class AatoAccessibilityService : AccessibilityService() {
             pkg != "com.android.systemui" &&
             !pkg.contains("inputmethod", ignoreCase = true)
 
-    private fun handleForegroundPackageChanged(pkg: String, cls: String) {
-        if (pkg == lastForegroundPackage && cls.isEmpty()) return
+    fun isLiveSessionActive(): Boolean {
+        if (AatoApp.instance.liveState.value.running) return true
+        if (AatoMcpService.state.value.running) return true
+        if (::overlay.isInitialized && overlay.isLiveInteractiveSession()) return true
+        return false
+    }
+
+    fun dismissBankingPromptForCurrentApp() {
+        val curPkg = resolveActiveApplicationPackage().ifBlank { lastForegroundPackage }
+        if (curPkg.isNotBlank() && curPkg != packageName) {
+            bankingPromptDismissedForPkg = curPkg
+        }
+        AatoControlManager.cancelLiveBankingPromptNotification(this)
+        if (::overlay.isInitialized) {
+            val label = resolveAppLabel(curPkg)
+            overlay.setProtectedAppState(
+                protectedNow = AatoApp.instance.prefs.hideOverlayInBankingApps,
+                showLivePrompt = false,
+                appPackage = curPkg,
+                appLabel = label,
+            )
+        }
+    }
+
+    fun onLiveSessionEnded() {
+        ui.post {
+            if (AatoControlManager.isDeviceLocked(this)) return@post
+            evaluateCurrentForeground(forceReevaluate = true)
+        }
+    }
+
+    private fun resolveActiveApplicationPackage(): String {
+        var activeAppPkg = ""
+        var topAppPkg = ""
+        var topAppLayer = Int.MIN_VALUE
+        val wins = runCatching { windows }.getOrNull() ?: return ""
+        for (w in wins) {
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val rootPkg = w.root?.packageName?.toString().orEmpty()
+                if (isRealAppPackage(rootPkg) && (rootPkg != packageName || page.sharath.aato.ui.MainActivity.isForeground)) {
+                    if (w.layer >= topAppLayer) {
+                        topAppLayer = w.layer
+                        topAppPkg = rootPkg
+                    }
+                    if (w.isActive) activeAppPkg = rootPkg
+                }
+            }
+        }
+        return activeAppPkg.ifBlank { topAppPkg }
+    }
+
+    private fun evaluateCurrentForeground(forceReevaluate: Boolean = false) {
+        if (AatoControlManager.isDeviceLocked(this)) return
+        val pkg = resolveActiveApplicationPackage().ifBlank { lastForegroundPackage }
+        if (pkg.isBlank()) return
+        if (pkg == packageName && page.sharath.aato.ui.MainActivity.isForeground) {
+            clearProtectedBankingState(pkg, lastForegroundClass)
+            return
+        }
+        if (isRealAppPackage(pkg) && pkg != packageName) {
+            handleForegroundPackageChanged(pkg, "", forceReevaluate = forceReevaluate)
+        }
+    }
+
+    private fun clearProtectedBankingState(pkg: String, cls: String) {
         lastForegroundPackage = pkg
         if (cls.isNotEmpty()) lastForegroundClass = cls
+        bankingPromptDismissedForPkg = null
+        bankingPauseTriggered.set(false)
+        AatoControlManager.cancelLiveBankingPromptNotification(this)
+        if (::overlay.isInitialized) {
+            overlay.setProtectedAppState(
+                protectedNow = false,
+                showLivePrompt = false,
+                appPackage = "",
+                appLabel = "",
+            )
+        }
+    }
+
+    private fun handleForegroundPackageChanged(
+        pkg: String,
+        cls: String,
+        forceReevaluate: Boolean = false,
+    ) {
         val label = resolveAppLabel(pkg)
         val isBank = AatoControlManager.isProtectedBankingApp(this, pkg, label)
-        if (::overlay.isInitialized) {
-            overlay.setInProtectedApp(isBank && AatoApp.instance.prefs.hideOverlayInBankingApps)
+        if (!forceReevaluate && !isBank && pkg == lastForegroundPackage && cls.isEmpty()) return
+
+        lastForegroundPackage = pkg
+        if (cls.isNotEmpty()) lastForegroundClass = cls
+
+        val prefs = AatoApp.instance.prefs
+        val decision = BankingGuardPolicy.evaluate(
+            packageName = pkg,
+            isProtectedBankingApp = isBank,
+            isLiveSession = isLiveSessionActive(),
+            autoPauseEnabled = prefs.autoPauseForBankingApps,
+            hideOverlayEnabled = prefs.hideOverlayInBankingApps,
+            dismissedForPackage = bankingPromptDismissedForPkg,
+        )
+
+        if (decision.shouldClearDismissal) {
+            bankingPromptDismissedForPkg = null
+            bankingPauseTriggered.set(false)
+            AatoControlManager.cancelLiveBankingPromptNotification(this)
         }
-        val idle = !AatoApp.instance.liveState.value.running && !AatoMcpService.state.value.running
-        if (isBank && idle && AatoApp.instance.prefs.autoPauseForBankingApps) {
-            AatoControlManager.pauseForBanking(this, reasonAppLabel = label)
+
+        if (::overlay.isInitialized) {
+            overlay.setProtectedAppState(
+                protectedNow = decision.shouldHideIdleOverlay,
+                showLivePrompt = decision.shouldShowLivePrompt,
+                appPackage = if (isBank) pkg else "",
+                appLabel = if (isBank) label else "",
+            )
+        }
+
+        when (decision.action) {
+            BankingGuardPolicy.Action.AUTO_PAUSE -> {
+                if (bankingPauseTriggered.compareAndSet(false, true)) {
+                    AatoControlManager.cancelLiveBankingPromptNotification(this)
+                    AatoControlManager.pauseForBanking(this, reasonAppLabel = label, postNotification = true)
+                }
+            }
+            BankingGuardPolicy.Action.OFFER_LIVE_PAUSE -> {
+                // If an overlay live surface (Skydive bar, Ask card, Drawer) is visible, its inline
+                // "Turn off" strip handles it; otherwise post a live banking prompt notification
+                // (e.g., headless MCP session or minimized overlay) so the user always has the option.
+                val hasOverlaySurface = ::overlay.isInitialized && overlay.hasVisibleLiveSurface()
+                if (!hasOverlaySurface) {
+                    AatoControlManager.postLiveBankingPromptNotification(this, label)
+                } else {
+                    AatoControlManager.cancelLiveBankingPromptNotification(this)
+                }
+            }
+            BankingGuardPolicy.Action.CLEAR,
+            BankingGuardPolicy.Action.HIDE_IDLE_OVERLAY,
+            BankingGuardPolicy.Action.KEEP_LIVE_DISMISSED,
+            -> {
+                AatoControlManager.cancelLiveBankingPromptNotification(this)
+            }
         }
     }
 
@@ -225,16 +365,21 @@ class AatoAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastUiChangeEpochMs = System.currentTimeMillis()
                 val pkg = event.packageName?.toString().orEmpty()
+                val cls = event.className?.toString().orEmpty()
                 // Ignore SystemUI, Android system, IME windows, and our own TYPE_ACCESSIBILITY_OVERLAY events
                 val isImeWin = pkg.isNotBlank() &&
                     windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && it.root?.packageName?.toString() == pkg } == true
                 if (isRealAppPackage(pkg) && !isImeWin && pkg != packageName) {
-                    handleForegroundPackageChanged(pkg, event.className?.toString().orEmpty())
+                    handleForegroundPackageChanged(pkg, cls)
                 } else if (pkg == packageName && page.sharath.aato.ui.MainActivity.isForeground) {
-                    lastForegroundPackage = pkg
-                    lastForegroundClass = event.className?.toString().orEmpty()
-                    if (::overlay.isInitialized) {
-                        overlay.setInProtectedApp(false)
+                    clearProtectedBankingState(pkg, cls)
+                } else {
+                    val activePkg = resolveActiveApplicationPackage()
+                    if (isRealAppPackage(activePkg) && activePkg != packageName) {
+                        val activeLabel = resolveAppLabel(activePkg)
+                        if (activePkg != lastForegroundPackage || AatoControlManager.isProtectedBankingApp(this, activePkg, activeLabel)) {
+                            handleForegroundPackageChanged(activePkg, "", forceReevaluate = true)
+                        }
                     }
                 }
             }
@@ -243,6 +388,15 @@ class AatoAccessibilityService : AccessibilityService() {
                 if (::overlay.isInitialized && !page.sharath.aato.ui.MainActivity.isForeground) {
                     val imeOpen = windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
                     overlay.onExternalImeChanged(imeOpen)
+                }
+                val activePkg = resolveActiveApplicationPackage()
+                if (activePkg == packageName && page.sharath.aato.ui.MainActivity.isForeground) {
+                    clearProtectedBankingState(activePkg, "")
+                } else if (isRealAppPackage(activePkg) && activePkg != packageName) {
+                    val activeLabel = resolveAppLabel(activePkg)
+                    if (activePkg != lastForegroundPackage || AatoControlManager.isProtectedBankingApp(this, activePkg, activeLabel)) {
+                        handleForegroundPackageChanged(activePkg, "", forceReevaluate = true)
+                    }
                 }
             }
         }
@@ -276,6 +430,9 @@ class AatoAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        bankingPauseTriggered.set(false)
+        bankingPromptDismissedForPkg = null
+        AatoControlManager.cancelLiveBankingPromptNotification(this)
         if (lockReceiverRegistered) {
             runCatching { unregisterReceiver(screenLockReceiver) }
             lockReceiverRegistered = false

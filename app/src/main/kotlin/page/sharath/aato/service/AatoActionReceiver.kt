@@ -22,8 +22,10 @@ class AatoActionReceiver : BroadcastReceiver() {
         const val ACTION_PAUSE_FOR_BANKING = "page.sharath.aato.ACTION_PAUSE_FOR_BANKING"
         const val ACTION_RESUME_CONTROL = "page.sharath.aato.ACTION_RESUME_CONTROL"
         const val ACTION_DISMISS_PAUSED_NOTIF = "page.sharath.aato.ACTION_DISMISS_PAUSED_NOTIF"
+        const val ACTION_DISMISS_LIVE_BANKING_PROMPT = "page.sharath.aato.ACTION_DISMISS_LIVE_BANKING_PROMPT"
         const val EXTRA_CHOICE_TEXT = "choice_text"
         const val EXTRA_CHAT_ID = "chat_id"
+        const val EXTRA_APP_LABEL = "app_label"
         const val KEY_INLINE_REPLY = "key_inline_reply"
     }
 
@@ -31,9 +33,16 @@ class AatoActionReceiver : BroadcastReceiver() {
         val chatId = intent?.getStringExtra(EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() }
         when (intent?.action) {
             ACTION_STOP -> AatoAgentService.stopActiveRun(context)
-            ACTION_PAUSE_FOR_BANKING -> AatoControlManager.pauseForBanking(context)
+            ACTION_PAUSE_FOR_BANKING -> {
+                val appLabel = intent.getStringExtra(EXTRA_APP_LABEL)?.takeIf { it.isNotBlank() }
+                AatoControlManager.pauseForBanking(context, reasonAppLabel = appLabel, postNotification = true)
+            }
             ACTION_RESUME_CONTROL -> AatoControlManager.resumeControl(context)
             ACTION_DISMISS_PAUSED_NOTIF -> AatoControlManager.cancelPausedNotification(context)
+            ACTION_DISMISS_LIVE_BANKING_PROMPT -> {
+                AatoAccessibilityService.instance?.dismissBankingPromptForCurrentApp()
+                AatoControlManager.cancelLiveBankingPromptNotification(context)
+            }
             ACTION_CHOICE -> {
                 val choice = intent.getStringExtra(EXTRA_CHOICE_TEXT)?.trim().orEmpty()
                 if (choice.isNotEmpty()) {
