@@ -42,7 +42,7 @@ object PhoneCli {
             when (a) {
                 "--all", "--clear", "--submit", "--long", "--snap", "--exact", "--scroll" ->
                     flags[a.removePrefix("--")] = "true"
-                "--text", "--app", "--ms", "--width", "--quality", "--dir", "--max", "--pkg" -> {
+                "--text", "--app", "--ms", "--width", "--quality", "--dir", "--max", "--pkg", "--ref" -> {
                     if (i + 1 < rest.size) {
                         flags[a.removePrefix("--")] = rest[++i]
                     }
@@ -182,13 +182,17 @@ object PhoneCli {
                     }
                 }
                 "scroll_to" -> {
-                    val query = pos.joinToString(" ").trim()
+                    val explicitRef = flags["ref"]?.takeIf { it.startsWith("@") }
+                    val posHasRef = explicitRef == null && pos.size >= 2 && pos[0].startsWith("@")
+                    val targetRef = explicitRef ?: if (posHasRef) pos[0] else null
+                    val query = (if (posHasRef) pos.drop(1) else pos).joinToString(" ").trim()
                     if (query.isEmpty()) {
-                        SandboxExecutor.ExecResult("", "Usage: phone scroll_to <query...> [--dir up|down] [--max 5] [--snap]\n", 1)
+                        SandboxExecutor.ExecResult("", "Usage: phone scroll_to [@ref] <query...> [--ref @ref] [--dir down|up|left|right] [--max 5] [--snap]\n", 1)
                     } else {
-                        val dir = flags["dir"]?.lowercase(Locale.ROOT)?.takeIf { it in setOf("up", "down", "left", "right") } ?: "up"
+                        val rawDir = flags["dir"]?.lowercase(Locale.ROOT)?.takeIf { it in setOf("down", "up", "left", "right") } ?: "down"
+                        val swipeDir = ScrollHelper.SwipeDirection.fromScrollArg(rawDir)?.wireName ?: "up"
                         val maxSwipes = flags["max"]?.toIntOrNull()?.coerceIn(1, 20) ?: 5
-                        val out = driver.scrollToText(query = query, direction = dir, maxSwipes = maxSwipes)
+                        val out = driver.scrollToText(query = query, direction = swipeDir, maxSwipes = maxSwipes, ref = targetRef)
                         withOptionalSnap(SandboxExecutor.ExecResult(out + "\n"))
                     }
                 }
@@ -222,21 +226,23 @@ object PhoneCli {
                         val dur = pos.getOrNull(4)?.toLongOrNull() ?: 420L
                         SandboxExecutor.ExecResult(driver.swipeCoords(x1, y1, x2, y2, dur) + "\n")
                     } else {
-                        val rawDir = pos.getOrNull(0) ?: "up"
-                        // `phone scroll down` (view content below) == `phone swipe up` (drag finger upward)
-                        val dir = if (sub == "scroll") {
-                            when (rawDir.lowercase(Locale.ROOT)) {
-                                "down" -> "up"
-                                "up" -> "down"
-                                "right" -> "left"
-                                "left" -> "right"
-                                else -> rawDir
-                            }
+                        val flagRef = flags["ref"]?.takeIf { it.startsWith("@") }
+                        val posRef = if (flagRef == null && pos.firstOrNull()?.startsWith("@") == true) pos[0] else null
+                        val targetRef = flagRef ?: posRef
+                        val dirArgs = if (posRef != null) pos.drop(1) else pos
+                        val rawDir = dirArgs.getOrNull(0) ?: if (sub == "scroll") "down" else "up"
+                        val mappedDir = if (sub == "scroll") {
+                            ScrollHelper.SwipeDirection.fromScrollArg(rawDir)?.wireName ?: rawDir
                         } else {
-                            rawDir
+                            ScrollHelper.SwipeDirection.fromSwipeArg(rawDir)?.wireName ?: rawDir
                         }
-                        val dur = pos.getOrNull(1)?.toLongOrNull() ?: 420L
-                        SandboxExecutor.ExecResult(driver.swipe(dir, 0.55f, dur) + "\n")
+                        val dur = dirArgs.getOrNull(1)?.toLongOrNull() ?: 420L
+                        val out = if (targetRef != null) {
+                            driver.swipeRef(targetRef, mappedDir, dur)
+                        } else {
+                            driver.swipe(mappedDir, 0.55f, dur)
+                        }
+                        SandboxExecutor.ExecResult(out + "\n")
                     }
                     withOptionalSnap(res)
                 }

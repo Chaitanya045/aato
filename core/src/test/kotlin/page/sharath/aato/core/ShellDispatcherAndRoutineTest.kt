@@ -121,8 +121,13 @@ class ShellDispatcherAndRoutineTest {
             return "Tapped text \"$query\""
         }
 
-        override fun scrollToText(query: String, direction: String, maxSwipes: Int): String {
-            calls.add("scrollToText:$query:$direction:$maxSwipes")
+        override fun swipeRef(ref: String, direction: String, durationMs: Long): String {
+            calls.add("swipeRef:$ref:$direction:$durationMs")
+            return "Swiped $direction inside $ref"
+        }
+
+        override fun scrollToText(query: String, direction: String, maxSwipes: Int, ref: String?): String {
+            calls.add("scrollToText:$query:$direction:$maxSwipes:${ref ?: "auto"}")
             return "Found \"$query\""
         }
 
@@ -186,7 +191,24 @@ class ShellDispatcherAndRoutineTest {
 
         val scrollTo = PhoneCli.dispatchPhone(driver, listOf("scroll_to", "About", "phone", "--dir", "down", "--max", "8"))
         assertEquals(0, scrollTo.exitCode)
-        assertTrue(driver.calls.contains("scrollToText:About phone:down:8"))
+        assertTrue(driver.calls.contains("scrollToText:About phone:up:8:auto"))
+
+        val scrollRef = PhoneCli.dispatchPhone(driver, listOf("scroll", "@e9", "right", "--snap"))
+        assertEquals(0, scrollRef.exitCode)
+        assertTrue(driver.calls.contains("swipeRef:@e9:left:420"))
+        assertTrue(scrollRef.stdout.contains("<untrusted_screen_data"))
+
+        val swipeRef = PhoneCli.dispatchPhone(driver, listOf("swipe", "@e9", "left", "300"))
+        assertEquals(0, swipeRef.exitCode)
+        assertTrue(driver.calls.contains("swipeRef:@e9:left:300"))
+
+        val scrollToPosRef = PhoneCli.dispatchPhone(driver, listOf("scroll_to", "@e9", "Directory", "--dir", "right", "--max", "6"))
+        assertEquals(0, scrollToPosRef.exitCode)
+        assertTrue(driver.calls.contains("scrollToText:Directory:left:6:@e9"))
+
+        val scrollToFlagRef = PhoneCli.dispatchPhone(driver, listOf("scroll_to", "Directory", "--ref", "@e9", "--dir", "right"))
+        assertEquals(0, scrollToFlagRef.exitCode)
+        assertTrue(driver.calls.contains("scrollToText:Directory:left:5:@e9"))
 
         // Verify --snap works on tap, click, type, swipe, scroll, open, key
         val snapTap = PhoneCli.dispatchPhone(driver, listOf("tap", "@e1", "--snap"))

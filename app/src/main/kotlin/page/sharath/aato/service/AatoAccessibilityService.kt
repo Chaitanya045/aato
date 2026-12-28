@@ -41,6 +41,7 @@ import page.sharath.aato.core.LiveTargetResolver
 import page.sharath.aato.core.MidChainGuard
 import page.sharath.aato.core.PolicyGuard
 import page.sharath.aato.core.ScreenTreePruner
+import page.sharath.aato.core.ScrollHelper
 import page.sharath.aato.core.StructuralUiSettle
 import page.sharath.aato.core.SurfaceDriver
 import page.sharath.aato.core.TextInputHelper
@@ -588,8 +589,29 @@ class AatoAccessibilityService : AccessibilityService() {
 
             val actions = node.actionList
             val hasClickAction = node.isClickable || actions.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
-            val hasScrollAction = node.isScrollable || actions.any {
-                it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            val canScrollUp = actions.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id }
+            val canScrollDown = actions.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id }
+            val canScrollLeft = actions.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id }
+            val canScrollRight = actions.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id }
+            val hasScrollAction = node.isScrollable ||
+                canScrollUp || canScrollDown || canScrollLeft || canScrollRight ||
+                actions.any {
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                }
+            val scrollAxes = if (hasScrollAction) {
+                ScrollHelper.axisFlagSuffix(
+                    ScrollHelper.inferAxes(
+                        className = clsName,
+                        bounds = bounds,
+                        screenHeight = screenRect.height(),
+                        canScrollUp = canScrollUp,
+                        canScrollDown = canScrollDown,
+                        canScrollLeft = canScrollLeft,
+                        canScrollRight = canScrollRight,
+                    ),
+                )
+            } else {
+                ""
             }
             val isEditable = node.isEditable || clsName.contains("EditText")
             val checkedNow = if (Build.VERSION.SDK_INT >= 36) {
@@ -668,6 +690,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 visibleToUser = node.isVisibleToUser,
                 password = node.isPassword,
                 sensitive = Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive,
+                scrollAxes = scrollAxes,
                 children = children,
             )
         } finally {
@@ -1652,8 +1675,8 @@ class AatoAccessibilityService : AccessibilityService() {
         }
         if (!scroll) return "Text not found: \"$needle\""
 
-        var prevFp = visibleTreeFingerprint()
-        for (attempt in 1..5) {
+        var prevFp = scrollTargetFingerprint(targetRef = null, horizontal = false, policy = policy)
+        for (attempt in 1..10) {
             swipeSmart("up", 420L, policy)
             runCatching { Thread.sleep(200L) }
             val nextSnap = captureSnapshot(policy, includeAll = false)
@@ -1661,8 +1684,8 @@ class AatoAccessibilityService : AccessibilityService() {
             findBestTextMatch(nextSnap.elements, needle, exact)?.let { match ->
                 return tapRef(match.ref, policy, longPress = false, approved = approved)
             }
-            val nextFp = visibleTreeFingerprint()
-            if (prevFp.isNotEmpty() && prevFp == nextFp) break
+            val nextFp = scrollTargetFingerprint(targetRef = null, horizontal = false, policy = policy)
+            if (prevFp.isNotEmpty() && !ScrollHelper.didScrollMove(prevFp, nextFp)) break
             prevFp = nextFp
         }
         return "Text not found after scrolling: \"$needle\""
@@ -1673,22 +1696,26 @@ class AatoAccessibilityService : AccessibilityService() {
         direction: String,
         maxSwipes: Int,
         policy: PolicyGuard,
+        targetRef: String? = null,
     ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val needle = query.trim()
         if (needle.isEmpty()) return "Error: query cannot be empty"
         if (peekWindowsForText(needle)) return "Found \"$needle\" on current screen"
 
+        val swipeDir = ScrollHelper.SwipeDirection.fromSwipeArg(direction)
+            ?: return "Unknown scroll_to direction: $direction (use up|down|left|right)"
         val limit = maxSwipes.coerceIn(1, 20)
-        var prevFp = visibleTreeFingerprint()
+        var prevFp = scrollTargetFingerprint(targetRef = targetRef, horizontal = swipeDir.isHorizontal, policy = policy)
         for (attempt in 1..limit) {
-            swipeSmart(direction, 420L, policy)
+            val res = swipeSmart(swipeDir.wireName, 420L, policy, targetRef = targetRef)
+            if (res.startsWith("Error:") || res.startsWith("BLOCKED:")) return res
             runCatching { Thread.sleep(200L) }
             if (peekWindowsForText(needle)) {
                 return "Found \"$needle\" after $attempt swipe(s)"
             }
-            val nextFp = visibleTreeFingerprint()
-            if (prevFp.isNotEmpty() && prevFp == nextFp) break
+            val nextFp = scrollTargetFingerprint(targetRef = targetRef, horizontal = swipeDir.isHorizontal, policy = policy)
+            if (prevFp.isNotEmpty() && !ScrollHelper.didScrollMove(prevFp, nextFp)) break
             prevFp = nextFp
         }
         return "Text \"$needle\" not found after scrolling $direction"
@@ -1927,85 +1954,80 @@ class AatoAccessibilityService : AccessibilityService() {
      * - Suspends overlays so zero touches are dropped as obscured
      * - Targets the largest visible scrollable feed / WebView (for up/down) or horizontal carousel (for left/right)
      * - Safely avoids sticky top headers and bottom navigation bars
-     * - Falls back to AccessibilityNodeInfo ACTION_SCROLL_FORWARD/BACKWARD if gesture is cancelled
+     * - Resolves explicit `@ref` targets (walking up to the enclosing scrollable container if `@ref` is an item inside a list/carousel)
+     * - Auto-selects the best scrollable container ranked by window Z-order, focus, axis match, and area
+     * - Verifies scroll movement against the target container's own subtree (not fixed headers) before firing a11y fallback
      */
-    fun swipeSmart(direction: String, durationMs: Long, policy: PolicyGuard): String {
+    fun swipeSmart(direction: String, durationMs: Long, policy: PolicyGuard, targetRef: String? = null): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
+        val swipeDir = ScrollHelper.SwipeDirection.fromSwipeArg(direction)
+            ?: return "Unknown swipe direction: $direction (use up|down|left|right)"
+        val dir = swipeDir.wireName
         var feedbackCoords: Quad? = null
         val result = overlay.withOverlaySuspended(settleMs = 55L) {
             val st = getCurrentState()
             if (policy.isBlocked(st.packageName)) return@withOverlaySuspended "BLOCKED: ${st.packageName} is restricted."
 
             val (sw, sh) = screenSize()
-            val dir = direction.lowercase()
-            val isHorizontal = dir == "left" || dir == "right"
-            val container = findBestScrollContainer(horizontal = isHorizontal, sw = sw, sh = sh)
-
-            val box = container?.second ?: Rect(
-                (sw * 0.12f).toInt(),
-                (sh * 0.20f).toInt(),
-                (sw * 0.88f).toInt(),
-                (sh * 0.76f).toInt(),
-            )
-            val cx = box.centerX().toFloat().coerceIn(20f, (sw - 20).toFloat())
-            val cy = box.centerY().toFloat().coerceIn(20f, (sh - 20).toFloat())
-
-            val quad = when (dir) {
-                "up", "down_scroll" -> {
-                    val topY = (box.top + box.height() * 0.22f).coerceIn(sh * 0.14f, sh * 0.80f)
-                    val botY = (box.top + box.height() * 0.78f).coerceIn(topY + 120f, sh * 0.82f)
-                    Quad(cx, botY, cx, topY)
+            val resolved: Pair<AccessibilityNodeInfo?, SurfaceDriver.Bounds> = if (targetRef != null) {
+                val refPkg = refPackages[targetRef].orEmpty()
+                if (refPkg.isNotBlank() && policy.isBlocked(refPkg)) {
+                    return@withOverlaySuspended "BLOCKED: $refPkg is restricted."
                 }
-                "down", "up_scroll" -> {
-                    val topY = (box.top + box.height() * 0.22f).coerceIn(sh * 0.14f, sh * 0.80f)
-                    val botY = (box.top + box.height() * 0.78f).coerceIn(topY + 120f, sh * 0.82f)
-                    Quad(cx, topY, cx, botY)
+                resolveScrollTarget(targetRef, swipeDir.isHorizontal, sw, sh, policy)
+                    ?: return@withOverlaySuspended "Error: unknown ref $targetRef (run `phone snap` first)"
+            } else {
+                val auto = findBestScrollContainer(horizontal = swipeDir.isHorizontal, sw = sw, sh = sh)
+                if (auto != null) {
+                    auto.first to auto.second
+                } else {
+                    null to SurfaceDriver.Bounds(
+                        (sw * 0.12f).toInt(),
+                        (sh * 0.20f).toInt(),
+                        (sw * 0.88f).toInt(),
+                        (sh * 0.76f).toInt(),
+                    )
                 }
-                "left" -> {
-                    val lx = (box.left + box.width() * 0.18f).coerceIn(20f, sw - 20f)
-                    val rx = (box.left + box.width() * 0.82f).coerceIn(lx + 100f, sw - 20f)
-                    Quad(rx, cy, lx, cy)
-                }
-                "right" -> {
-                    val lx = (box.left + box.width() * 0.18f).coerceIn(20f, sw - 20f)
-                    val rx = (box.left + box.width() * 0.82f).coerceIn(lx + 100f, sw - 20f)
-                    Quad(lx, cy, rx, cy)
-                }
-                else -> return@withOverlaySuspended "Unknown swipe direction: $direction (use up|down|left|right)"
             }
+
+            val containerNode = resolved.first
+            val box = resolved.second
+            val swipeQuad = ScrollHelper.computeSwipeQuad(box, swipeDir, sw, sh)
+            val quad = Quad(swipeQuad.x1, swipeQuad.y1, swipeQuad.x2, swipeQuad.y2)
             val (x1, y1, x2, y2) = quad
 
-            val beforeFp = visibleTreeFingerprint()
-            val ok = dispatchSwipeGesture(x1, y1, x2, y2, durationMs.coerceIn(240L, 1200L))
+            val beforeFp = containerSubtreeFingerprint(containerNode, swipeDir.isHorizontal, sw, sh)
+            val ok = dispatchSwipeGesture(x1, y1, x2, y2, durationMs.coerceIn(240L, 1200L), settleHoldMs = 65L)
             if (ok) {
                 feedbackCoords = quad
                 runCatching { Thread.sleep(150L) }
             }
-            val afterFp = visibleTreeFingerprint()
-            val moved = beforeFp.isNotEmpty() && beforeFp != afterFp
+            val afterFp = containerSubtreeFingerprint(containerNode, swipeDir.isHorizontal, sw, sh)
+            val moved = ScrollHelper.didScrollMove(beforeFp, afterFp)
 
-            if ((!ok || !moved) && container != null) {
-                val action = when (dir) {
-                    "up", "down_scroll" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                    "down", "up_scroll" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                    "left" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
-                    "right" -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
-                    else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            if ((!ok || !moved) && containerNode != null) {
+                val action = when (swipeDir) {
+                    ScrollHelper.SwipeDirection.UP -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    ScrollHelper.SwipeDirection.DOWN -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    ScrollHelper.SwipeDirection.LEFT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+                    ScrollHelper.SwipeDirection.RIGHT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id
                 }
-                val fallbackAction = if (dir == "up" || dir == "down_scroll" || dir == "left") {
+                val fallbackAction = if (swipeDir == ScrollHelper.SwipeDirection.UP || swipeDir == ScrollHelper.SwipeDirection.LEFT) {
                     AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                 } else {
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 }
-                if (container.first.refresh() &&
-                    (container.first.performAction(action) || container.first.performAction(fallbackAction))
+                if (containerNode.refresh() &&
+                    (containerNode.performAction(action) || containerNode.performAction(fallbackAction))
                 ) {
                     feedbackCoords = quad
-                    return@withOverlaySuspended "Scrolled $dir via accessibility fallback"
+                    val refNote = if (targetRef != null) " inside $targetRef" else ""
+                    return@withOverlaySuspended "Scrolled $dir$refNote via accessibility fallback"
                 }
             }
             if (ok) {
-                "Swiped $dir (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()})"
+                val refNote = if (targetRef != null) " inside $targetRef" else ""
+                "Swiped $dir$refNote (${x1.toInt()},${y1.toInt()})->(${x2.toInt()},${y2.toInt()})"
             } else {
                 "Swipe cancelled"
             }
@@ -2020,12 +2042,108 @@ class AatoAccessibilityService : AccessibilityService() {
 
     private data class Quad(val x1: Float, val y1: Float, val x2: Float, val y2: Float)
 
-    private fun findBestScrollContainer(horizontal: Boolean, sw: Int, sh: Int): Pair<AccessibilityNodeInfo, Rect>? {
-        val screenRect = Rect(0, 0, sw, sh)
-        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+    private fun resolveScrollTarget(
+        ref: String,
+        horizontal: Boolean,
+        sw: Int,
+        sh: Int,
+        policy: PolicyGuard,
+    ): Pair<AccessibilityNodeInfo?, SurfaceDriver.Bounds>? {
+        val fallbackBounds = refBounds[ref] ?: return null
+        val cachedNode = refNodes[ref]
+        val liveNode = cachedNode?.takeIf { it.refresh() && it.isVisibleToUser }
+
+        if (liveNode != null) {
+            val enclosing = findEnclosingScrollable(liveNode, horizontal, sh)
+            val chosen = enclosing ?: liveNode
+            val r = Rect()
+            chosen.getBoundsInScreen(r)
+            val clipped = ScrollHelper.clipBoundsToScreen(SurfaceDriver.Bounds(r.left, r.top, r.right, r.bottom), sw, sh)
+            if (clipped != null && clipped.width >= 40 && clipped.height >= 40) {
+                return (if (enclosing != null) enclosing else chosen.takeIf { isNodeScrollable(it) }) to clipped
+            }
+        }
+
+        // Fallback to drifted ref recovery if cached node went stale
+        val meta = refMeta[ref]
+        val label = refLabels[ref].orEmpty()
+        var targetBounds = fallbackBounds
+        if (meta != null) {
+            val liveEls = runCatching { peekLiveElementsForSnap(policy) }.getOrDefault(emptyList())
+            val recovered = LiveTargetResolver.resolveDriftedRef(
+                expectedUid = meta.first,
+                expectedViewId = meta.second,
+                expectedLabel = label,
+                liveElements = liveEls,
+                screenWidth = sw,
+                screenHeight = sh,
+                expectedBounds = fallbackBounds,
+            )
+            if (recovered != null) {
+                targetBounds = recovered.element.bounds
+            }
+        }
+        val clipped = ScrollHelper.clipBoundsToScreen(targetBounds, sw, sh) ?: targetBounds
+        return null to clipped
+    }
+
+    private fun isNodeScrollable(n: AccessibilityNodeInfo): Boolean {
+        val cls = n.className?.toString().orEmpty()
+        return n.isScrollable ||
+            cls.contains("ScrollView") ||
+            cls.contains("RecyclerView") ||
+            cls.contains("WebView") ||
+            cls.contains("ViewPager") ||
+            n.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id ||
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id ||
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id ||
+                    it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
+            }
+    }
+
+    private fun findEnclosingScrollable(node: AccessibilityNodeInfo, horizontal: Boolean, sh: Int): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = node
+        var anyScrollable: AccessibilityNodeInfo? = null
+        var depth = 0
+        val r = Rect()
+        while (cur != null && depth <= 6) {
+            if (cur.refresh() && cur.isVisibleToUser && isNodeScrollable(cur)) {
+                cur.getBoundsInScreen(r)
+                val acts = cur.actionList
+                val axis = ScrollHelper.inferAxes(
+                    className = cur.className?.toString().orEmpty(),
+                    bounds = SurfaceDriver.Bounds(r.left, r.top, r.right, r.bottom),
+                    screenHeight = sh,
+                    canScrollUp = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id },
+                    canScrollDown = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id },
+                    canScrollLeft = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id },
+                    canScrollRight = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id },
+                )
+                if (ScrollHelper.axisMatches(axis, horizontal)) return cur
+                if (anyScrollable == null) anyScrollable = cur
+            }
+            cur = cur.parent
+            depth++
+        }
+        return anyScrollable
+    }
+
+    private fun findBestScrollContainer(horizontal: Boolean, sw: Int, sh: Int): Pair<AccessibilityNodeInfo, SurfaceDriver.Bounds>? {
+        val candidates = mutableListOf<ScrollHelper.ScrollCandidate>()
+        val nodeById = HashMap<Long, AccessibilityNodeInfo>()
+        var nextId = 1L
         val wins = windows ?: emptyList()
+        val r = Rect()
         for (win in wins) {
-            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val kind = mapWindowKind(win.type)
+            if (kind != ScreenTreePruner.WindowKind.APPLICATION &&
+                !(kind == ScreenTreePruner.WindowKind.SYSTEM && win.isFocused)
+            ) {
+                continue
+            }
             val root = win.root ?: continue
             val stack = ArrayDeque<AccessibilityNodeInfo>()
             stack.addLast(root)
@@ -2033,39 +2151,40 @@ class AatoAccessibilityService : AccessibilityService() {
                 val n = stack.removeLast()
                 for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.addLast(it) }
                 if (!n.isVisibleToUser) continue
-                val cls = n.className?.toString().orEmpty()
-                val isScroll = n.isScrollable ||
-                    cls.contains("ScrollView") ||
-                    cls.contains("RecyclerView") ||
-                    cls.contains("WebView") ||
-                    cls.contains("ViewPager") ||
-                    n.actionList.any {
-                        it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
-                            it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD ||
-                            it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id ||
-                            it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
-                    }
-                if (!isScroll) continue
+                if (!isNodeScrollable(n)) continue
 
-                val r = Rect()
                 n.getBoundsInScreen(r)
-                if (!r.intersect(screenRect)) continue
-                if (r.width() < 80 || r.height() < 80) continue
-
-                val looksHorizontal = cls.contains("HorizontalScrollView") ||
-                    cls.contains("ViewPager") ||
-                    n.actionList.any {
-                        it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id ||
-                            it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id
-                    } ||
-                    (r.width() > r.height() * 1.4f && r.height() < sh * 0.55f)
-
-                if (horizontal == looksHorizontal) {
-                    candidates.add(n to r)
-                }
+                val acts = n.actionList
+                val id = nextId++
+                nodeById[id] = n
+                candidates.add(
+                    ScrollHelper.ScrollCandidate(
+                        id = id,
+                        windowLayer = win.layer,
+                        windowFocused = win.isFocused,
+                        windowActive = win.isActive,
+                        windowKind = kind,
+                        className = n.className?.toString().orEmpty(),
+                        bounds = SurfaceDriver.Bounds(r.left, r.top, r.right, r.bottom),
+                        isScrollable = n.isScrollable,
+                        canScrollForward = acts.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD },
+                        canScrollBackward = acts.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD },
+                        canScrollUp = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id },
+                        canScrollDown = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id },
+                        canScrollLeft = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id },
+                        canScrollRight = acts.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id },
+                    ),
+                )
             }
         }
-        return candidates.maxByOrNull { (_, r) -> r.width().toLong() * r.height().toLong() }
+        val selected = ScrollHelper.selectBestContainer(
+            candidates = candidates,
+            horizontal = horizontal,
+            screenWidth = sw,
+            screenHeight = sh,
+        ) ?: return null
+        val node = nodeById[selected.candidate.id] ?: return null
+        return node to selected.clippedBounds
     }
 
     fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, policy: PolicyGuard): String {
@@ -2125,26 +2244,52 @@ class AatoAccessibilityService : AccessibilityService() {
         return completed
     }
 
-    /** Lightweight fingerprint of visible labels + positions to verify whether a scroll actually moved content. */
-    private fun visibleTreeFingerprint(): String {
-        val root = rootInActiveWindow ?: return ""
-        val sb = StringBuilder()
+    private fun scrollTargetFingerprint(targetRef: String?, horizontal: Boolean, policy: PolicyGuard): String {
+        val (sw, sh) = screenSize()
+        val container = if (targetRef != null) {
+            resolveScrollTarget(targetRef, horizontal, sw, sh, policy)?.first
+        } else {
+            findBestScrollContainer(horizontal = horizontal, sw = sw, sh = sh)?.first
+        }
+        return containerSubtreeFingerprint(container, horizontal, sw, sh)
+    }
+
+    /**
+     * Fingerprints visible labels and (left, top) coordinates inside [container] so static headers
+     * outside the scrolling list never cause false no-op detection (double-scroll overshoot or
+     * premature scroll_to/tap_text abort).
+     */
+    private fun containerSubtreeFingerprint(
+        container: AccessibilityNodeInfo?,
+        fallbackHorizontal: Boolean,
+        sw: Int,
+        sh: Int,
+    ): String {
+        val targetRoot = when {
+            container != null && container.refresh() -> container
+            container != null -> findBestScrollContainer(fallbackHorizontal, sw, sh)?.first ?: rootInActiveWindow
+            else -> findBestScrollContainer(fallbackHorizontal, sw, sh)?.first ?: rootInActiveWindow
+        } ?: return ""
+
+        val screenRect = Rect(0, 0, sw, sh)
+        val items = ArrayList<ScrollHelper.FingerprintItem>(ScrollHelper.DEFAULT_FINGERPRINT_LIMIT)
         val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.addLast(root)
-        var count = 0
+        stack.addLast(targetRoot)
         val r = Rect()
-        while (stack.isNotEmpty() && count < 28) {
+        val limit = if (container != null) ScrollHelper.DEFAULT_FINGERPRINT_LIMIT else 96
+        while (stack.isNotEmpty() && items.size < limit) {
             val n = stack.removeLast()
             for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.addLast(it) }
             if (!n.isVisibleToUser) continue
             val t = n.text?.toString()?.trim().orEmpty().ifEmpty { n.contentDescription?.toString()?.trim().orEmpty() }
             if (t.isNotEmpty()) {
                 n.getBoundsInScreen(r)
-                sb.append(t.take(24)).append('@').append(r.top / 20).append(';')
-                count++
+                if (r.width() > 0 && r.height() > 0 && Rect.intersects(r, screenRect)) {
+                    items.add(ScrollHelper.FingerprintItem(t, r.left, r.top))
+                }
             }
         }
-        return sb.toString()
+        return ScrollHelper.buildFingerprint(items, maxItems = limit)
     }
 
     /** Draws crisp Set-of-Mark `@eN` pills on interactive elements so vision models never guess pixel coords. */
@@ -2192,25 +2337,58 @@ class AatoAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+    private fun dispatchSwipeGesture(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long,
+        settleHoldMs: Long = 0L,
+    ): Boolean {
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val gd = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
+        val useHold = settleHoldMs > 0L
+        val stroke1 = GestureDescription.StrokeDescription(path, 0, durationMs, useHold)
+        val gd1 = GestureDescription.Builder()
+            .addStroke(stroke1)
             .build()
         val latch = CountDownLatch(1)
         var completed = false
         val dispatched = dispatchGesture(
-            gd,
+            gd1,
             object : GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) { completed = true; latch.countDown() }
+                override fun onCompleted(d: GestureDescription?) {
+                    if (!useHold) {
+                        completed = true
+                        latch.countDown()
+                        return
+                    }
+                    // Brief zero-velocity hold at endpoint kills OverScroller fling overshoot so
+                    // scrolling moves predictably page-by-page without skipping items.
+                    val holdPath = Path().apply {
+                        moveTo(x2, y2)
+                        lineTo(x2, y2)
+                    }
+                    val gd2 = GestureDescription.Builder()
+                        .addStroke(stroke1.continueStroke(holdPath, 0L, settleHoldMs, false))
+                        .build()
+                    val dispatched2 = dispatchGesture(
+                        gd2,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(d2: GestureDescription?) { completed = true; latch.countDown() }
+                            override fun onCancelled(d2: GestureDescription?) { latch.countDown() }
+                        },
+                        null,
+                    )
+                    if (!dispatched2) latch.countDown()
+                }
                 override fun onCancelled(d: GestureDescription?) { latch.countDown() }
             },
             null,
         )
-        if (dispatched) latch.await(3, TimeUnit.SECONDS)
+        if (dispatched) latch.await(4, TimeUnit.SECONDS)
         return completed
     }
 
