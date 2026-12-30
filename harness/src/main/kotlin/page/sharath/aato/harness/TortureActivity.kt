@@ -143,6 +143,9 @@ class TortureActivity : Activity() {
             "header_feed_scroll" -> buildHeaderFeedScrollScreen()
             "multi_carousel" -> buildMultiCarouselScreen()
             "modal_sheet_scroll" -> buildModalSheetScrollScreen()
+            "strict_ime_search" -> buildStrictImeSearchScreen()
+            "webview_form_submit" -> buildWebViewFormSubmitScreen()
+            "multi_field_wrapper" -> buildMultiFieldWrapperScreen()
             else -> buildBankObscuredScreen()
         }
 
@@ -760,6 +763,171 @@ class TortureActivity : Activity() {
             activeDialog = dlg
         }
         return bgScroll
+    }
+
+    /**
+     * Typing Case A: Real-world strict `IME_ACTION_SEARCH` listener + pre-filled query + bottom button.
+     * Reproduces AOSP `TextView.ACTION_IME_ENTER` passing `actionId=0` (missed by strict listeners),
+     * `$50` shell variable expansion, and soft-keyboard occlusion of bottom buttons.
+     */
+    private fun buildStrictImeSearchScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(18))
+        }
+        outer.addView(TextView(this).apply {
+            text = "Restaurant Search"
+            textSize = 20f
+            setTextColor(Color.parseColor("#111827"))
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        val resultLabel = TextView(this).apply {
+            text = "Waiting for search submit..."
+            textSize = 15f
+            setTextColor(Color.parseColor("#4B5563"))
+            setPadding(0, dp(8), 0, dp(16))
+        }
+
+        val input = EditText(this).apply {
+            setText("Old query")
+            hint = "Search menu items"
+            contentDescription = "Search Box"
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            isSingleLine = true
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    val q = v.text.toString()
+                    record("STRICT_SEARCH_SUBMITTED", q)
+                    resultLabel.text = "Submitted: $q"
+                    resultLabel.setTextColor(Color.parseColor("#047857"))
+                    true
+                } else {
+                    record("STRICT_SEARCH_WRONG_ACTION", "actionId=$actionId")
+                    false
+                }
+            }
+        }
+        outer.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+        outer.addView(resultLabel)
+        outer.addView(View(this), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val bottomBtn = Button(this).apply {
+            text = "Apply Filter"
+            setOnClickListener {
+                record("BOTTOM_APPLY_CLICKED", input.text.toString())
+                setBackgroundColor(Color.parseColor("#10B981"))
+                setTextColor(Color.WHITE)
+            }
+        }
+        outer.addView(bottomBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)))
+        return outer
+    }
+
+    /**
+     * Typing Case B: Chromium WebView HTML `<form>` with pre-filled `<input type="search">` and JS onsubmit.
+     * Tests clearing, Unicode/currency typing, and Enter/Search form submission inside WebView.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebViewFormSubmitScreen(): View {
+        val wv = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            addJavascriptInterface(
+                object {
+                    @JavascriptInterface
+                    fun onEvent(name: String, detail: String) {
+                        record(name, detail)
+                    }
+                },
+                "HarnessBridge",
+            )
+        }
+        val html = """
+            <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>
+              body{font-family:sans-serif;margin:0;padding:20px;background:#f5f6fa;color:#111}
+              h2{margin:0 0 12px 0;font-size:20px}
+              input{width:100%;box-sizing:border-box;padding:14px;font-size:16px;border-radius:10px;border:1px solid #94a3b8;margin-bottom:14px}
+              #out{padding:14px;border-radius:10px;background:#e2e8f0;font-size:15px}
+            </style></head><body>
+              <h2>Web Flight Search</h2>
+              <form id="f" onsubmit="event.preventDefault(); var v=document.getElementById('q').value; document.getElementById('out').innerText='Submitted: '+v; document.getElementById('out').style.background='#d1fae5'; HarnessBridge.onEvent('WEBVIEW_FORM_SUBMITTED', v);">
+                <input id="q" type="search" enterkeyhint="search" aria-label="Flight Search" value="Old Flight" />
+              </form>
+              <div id="out">Waiting for form submit...</div>
+            </body></html>
+        """.trimIndent()
+        wv.loadDataWithBaseURL("https://harness.local/", html, "text/html", "utf-8", null)
+        return wv
+    }
+
+    /**
+     * Typing Case C: Multi-field form where Field 1 holds initial focus and Field 2 sits inside a
+     * non-editable clickable wrapper (Jetpack Compose / Flutter / RN TextField wrapper pattern).
+     * Tests focus hijacking, `$50` preservation, and clear-to-empty.
+     */
+    private fun buildMultiFieldWrapperScreen(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(18))
+        }
+        col.addView(TextView(this).apply {
+            text = "Checkout Details"
+            textSize = 20f
+            setTextColor(Color.parseColor("#111827"))
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        col.addView(TextView(this).apply {
+            text = "Promo Code"
+            textSize = 13f
+            setTextColor(Color.parseColor("#6B7280"))
+        })
+        val promoInput = EditText(this).apply {
+            setText("OLD10")
+            hint = "Enter promo"
+            contentDescription = "Promo Input"
+            isSingleLine = true
+        }
+        col.addView(promoInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(18) })
+
+        col.addView(TextView(this).apply {
+            text = "Delivery Note"
+            textSize = 13f
+            setTextColor(Color.parseColor("#6B7280"))
+        })
+        val noteInput = EditText(this).apply {
+            setText("Previous note")
+            hint = "Add note"
+            contentDescription = "Note Input"
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            isSingleLine = true
+        }
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            isClickable = true
+            contentDescription = "Delivery Note Wrapper"
+            setOnClickListener {
+                noteInput.requestFocus()
+            }
+            addView(noteInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
+        }
+        col.addView(wrapper, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(18) })
+
+        val saveBtn = Button(this).apply {
+            text = "Save Details"
+            setOnClickListener {
+                record("CHECKOUT_SAVED", "promo=${promoInput.text}|note=${noteInput.text}")
+                setBackgroundColor(Color.parseColor("#10B981"))
+                setTextColor(Color.WHITE)
+            }
+        }
+        col.addView(saveBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)))
+
+        promoInput.post { promoInput.requestFocus() }
+        return col
     }
 
     /**
