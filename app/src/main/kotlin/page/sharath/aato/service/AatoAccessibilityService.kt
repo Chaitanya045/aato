@@ -57,6 +57,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicReferenceArray
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Tier 1 on-device Android OS observation & control service.
@@ -83,6 +85,29 @@ class AatoAccessibilityService : AccessibilityService() {
     @Volatile
     var lastUiChangeEpochMs: Long = 0L
         private set
+
+    private val uiEventLock = ReentrantLock()
+    private val uiEventSignal = uiEventLock.newCondition()
+
+    @Volatile
+    var uiEventSeq: Long = 0L
+        private set
+
+    private fun notifyUiEventChanged(nowMs: Long) {
+        lastUiChangeEpochMs = nowMs
+        uiEventLock.withLock {
+            uiEventSeq++
+            uiEventSignal.signalAll()
+        }
+    }
+
+    fun awaitUiEventOrTimeout(maxWaitMs: Long, sinceSeq: Long) {
+        if (maxWaitMs <= 0L) return
+        uiEventLock.withLock {
+            if (uiEventSeq != sinceSeq) return
+            runCatching { uiEventSignal.await(maxWaitMs, TimeUnit.MILLISECONDS) }
+        }
+    }
 
     @Volatile
     var lastForegroundPackage: String = ""
@@ -406,7 +431,7 @@ class AatoAccessibilityService : AccessibilityService() {
         if (locked) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                lastUiChangeEpochMs = System.currentTimeMillis()
+                notifyUiEventChanged(System.currentTimeMillis())
                 val pkg = event.packageName?.toString().orEmpty()
                 val cls = event.className?.toString().orEmpty()
                 // Ignore SystemUI, Android system, IME windows, and our own TYPE_ACCESSIBILITY_OVERLAY events
@@ -427,7 +452,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 }
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
-                lastUiChangeEpochMs = System.currentTimeMillis()
+                notifyUiEventChanged(System.currentTimeMillis())
                 if (::overlay.isInitialized && !page.sharath.aato.ui.MainActivity.isForeground) {
                     val imeOpen = windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
                     overlay.onExternalImeChanged(imeOpen)
@@ -564,10 +589,12 @@ class AatoAccessibilityService : AccessibilityService() {
             if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
             val root = win.root ?: continue
             val stack = ArrayDeque<AccessibilityNodeInfo>()
+            val seen = HashSet<AccessibilityNodeInfo>()
             stack.addLast(root)
             var visited = 0
             while (stack.isNotEmpty() && visited < 2000) {
                 val node = stack.removeLast()
+                if (!seen.add(node)) continue
                 visited++
                 if (node.isVisibleToUser) {
                     val t = node.text?.toString()
@@ -583,6 +610,50 @@ class AatoAccessibilityService : AccessibilityService() {
             }
         }
         return false
+    }
+
+    private fun buildStateFromWindows(
+        wins: List<AccessibilityWindowInfo>,
+        sw: Int,
+        sh: Int,
+        prefetchedRoots: MutableMap<Int, AccessibilityNodeInfo>,
+    ): SurfaceDriver.SurfaceState {
+        var activeAppPkg = ""
+        var topAppPkg = ""
+        var topAppLayer = Int.MIN_VALUE
+        var imeVisible = false
+        val screenRect = Rect(0, 0, sw, sh)
+        val imeRect = Rect()
+        for (w in wins) {
+            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                w.getBoundsInScreen(imeRect)
+                if (imeRect.width() > 0 && imeRect.height() >= 80 && Rect.intersects(imeRect, screenRect)) {
+                    imeVisible = true
+                }
+            }
+            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val root = prefetchedRoots.getOrPut(w.id) { w.root ?: continue }
+                val rootPkg = root.packageName?.toString().orEmpty()
+                if (isRealAppPackage(rootPkg) && (rootPkg != packageName || page.sharath.aato.ui.MainActivity.isForeground)) {
+                    if (w.layer >= topAppLayer) {
+                        topAppLayer = w.layer
+                        topAppPkg = rootPkg
+                    }
+                    if (w.isActive) activeAppPkg = rootPkg
+                }
+            }
+        }
+        val pkg = activeAppPkg.ifBlank { topAppPkg }.ifBlank { lastForegroundPackage }
+        val appLabel = resolveAppLabel(pkg)
+        return SurfaceDriver.SurfaceState(
+            packageName = pkg,
+            activityName = lastForegroundClass,
+            appLabel = appLabel,
+            displayId = Display.DEFAULT_DISPLAY,
+            width = sw,
+            height = sh,
+            imeVisible = imeVisible,
+        )
     }
 
     private fun captureSnapshotInternal(policy: PolicyGuard, includeAll: Boolean): SurfaceDriver.Snapshot {
@@ -601,7 +672,10 @@ class AatoAccessibilityService : AccessibilityService() {
             setAutomationProfileActive(true)
             runCatching { Thread.sleep(50L) }
         }
-        val state = getCurrentState()
+        val (sw, sh) = screenSize()
+        val rawWins = windows ?: emptyList()
+        val prefetchedRoots = HashMap<Int, AccessibilityNodeInfo>(rawWins.size.coerceAtLeast(4))
+        val state = buildStateFromWindows(rawWins, sw, sh, prefetchedRoots)
         if (state.packageName == packageName && !includeAll) {
             return SurfaceDriver.Snapshot(
                 state = state,
@@ -623,10 +697,8 @@ class AatoAccessibilityService : AccessibilityService() {
             )
         }
 
-        val (sw, sh) = screenSize()
-
         clearCachedNodes()
-        val wins = (windows ?: emptyList()).sortedWith(
+        val wins = rawWins.sortedWith(
             compareByDescending<AccessibilityWindowInfo> { it.layer }
                 .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }
                 .thenByDescending { it.isFocused }
@@ -643,7 +715,7 @@ class AatoAccessibilityService : AccessibilityService() {
             if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
                 win.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
             ) continue
-            val root = win.root ?: continue
+            val root = prefetchedRoots[win.id] ?: win.root ?: continue
             val winPkg = root.packageName?.toString().orEmpty()
             if (policy.isBlocked(winPkg)) continue
             val winBounds = Rect()
@@ -1603,14 +1675,28 @@ class AatoAccessibilityService : AccessibilityService() {
      * Lightweight read-only structural SHA-256 digest without suspending overlays.
      * Used by [StructuralUiSettle] to wait until slow screens finish settling cleanly.
      */
-    fun peekStructuralDigest(): String {
-        if (AatoControlManager.isDeviceLocked(this)) return ""
+    fun peekStructuralDigest(): String = peekStructuralObservation().digest
+
+    /**
+     * Prefetched structural observation with splash-overlay and loading-spinner detection
+     * for [StructuralUiSettle.waitUntilSettledObserved] and [waitForAppLaunch].
+     */
+    fun peekStructuralObservation(): StructuralUiSettle.DigestObservation {
+        if (AatoControlManager.isDeviceLocked(this)) {
+            return StructuralUiSettle.DigestObservation(digest = "")
+        }
         val (sw, sh) = screenSize()
         val screenRect = Rect(0, 0, sw, sh)
-        val wins = (windows ?: emptyList()).sortedByDescending { it.layer }
+        val wins = (windows ?: emptyList()).sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                .thenByDescending { it.layer },
+        )
         val digestNodes = ArrayList<StructuralUiSettle.DigestNode>(96)
-        var topPkg = lastForegroundPackage
-        var topPkgAssigned = false
+        var topPkg = ""
+        var interactiveCount = 0
+        var meaningfulCount = 0
+        var hasLoadingIndicator = false
+        var hasSplashOverlay = false
         var visited = 0
 
         for (win in wins) {
@@ -1618,6 +1704,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 win.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER ||
                 win.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
             ) continue
+            val winTitle = win.title?.toString().orEmpty()
             val root = win.root ?: continue
             val winPkg = root.packageName?.toString().orEmpty()
             val winBounds = Rect()
@@ -1626,22 +1713,44 @@ class AatoAccessibilityService : AccessibilityService() {
             if (isThinSystemBarChrome(kind, winPkg, win.isFocused, winBounds, sh)) {
                 continue
             }
-            if (!topPkgAssigned && winPkg.isNotBlank() && winPkg != packageName && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+            if (winTitle.startsWith("Splash Screen ", ignoreCase = true)) {
+                hasSplashOverlay = true
+            }
+            if (topPkg.isBlank() &&
+                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                isRealAppPackage(winPkg) &&
+                (winPkg != packageName || page.sharath.aato.ui.MainActivity.isForeground)
+            ) {
                 topPkg = winPkg
-                topPkgAssigned = true
             }
             val kindName = kind.name
             val stack = ArrayDeque<AccessibilityNodeInfo>()
+            val seen = HashSet<AccessibilityNodeInfo>()
             stack.addLast(root)
             val rawR = Rect()
             while (stack.isNotEmpty() && visited < 360) {
                 val node = stack.removeLast()
+                if (!seen.add(node)) continue
                 visited++
                 if (!node.isVisibleToUser) continue
                 node.getBoundsInScreen(rawR)
+                val hasPositiveBounds = rawR.width() > 0 && rawR.height() > 0
+                if (hasPositiveBounds && !Rect.intersects(rawR, screenRect)) {
+                    // Prune completely off-screen subtrees (e.g. off-screen ScrollView/RecyclerView cards)
+                    // so settle polling never burns hundreds of cold Binder IPCs on off-screen nodes.
+                    continue
+                }
                 val clipped = Rect(rawR)
                 val visibleRect = clipped.intersect(screenRect) && clipped.width() >= 4 && clipped.height() >= 4
                 if (visibleRect) {
+                    val cls = node.className?.toString().orEmpty()
+                    val shortCls = cls.substringAfterLast('.')
+                    if (cls == "android.window.SplashScreenView") {
+                        hasSplashOverlay = true
+                    }
+                    if (shortCls == "ProgressBar" || shortCls.endsWith("ProgressBar")) {
+                        hasLoadingIndicator = true
+                    }
                     val text = node.text?.toString()?.trim().orEmpty()
                     val desc = node.contentDescription?.toString()?.trim().orEmpty()
                     val stateDesc = node.stateDescription?.toString()?.trim().orEmpty()
@@ -1649,34 +1758,40 @@ class AatoAccessibilityService : AccessibilityService() {
                     val editable = node.isEditable
                     val scrollable = node.isScrollable
                     val checkable = node.isCheckable
-                    if (text.isNotEmpty() || desc.isNotEmpty() || clickable || editable || checkable) {
-                        val checkedNow = if (Build.VERSION.SDK_INT >= 36) {
-                            node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
-                        } else {
-                            @Suppress("DEPRECATION")
-                            node.isChecked
+                    val isInteractive = clickable || editable || checkable
+                    val isNoisyMeter = shortCls.endsWith("ProgressBar") || shortCls.endsWith("SeekBar")
+                    if (isInteractive) interactiveCount++
+                    if (text.isNotEmpty() || desc.isNotEmpty() || isInteractive) {
+                        meaningfulCount++
+                        if (!isNoisyMeter || isInteractive || text.isNotEmpty()) {
+                            val checkedNow = if (Build.VERSION.SDK_INT >= 36) {
+                                node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                            } else {
+                                @Suppress("DEPRECATION")
+                                node.isChecked
+                            }
+                            digestNodes.add(
+                                StructuralUiSettle.DigestNode(
+                                    windowType = kindName,
+                                    windowLayer = win.layer,
+                                    className = cls,
+                                    viewId = node.viewIdResourceName.orEmpty(),
+                                    text = text,
+                                    contentDesc = desc,
+                                    stateDesc = stateDesc,
+                                    normLeft = (clipped.left * 1000) / sw,
+                                    normTop = (clipped.top * 1000) / sh,
+                                    normRight = (clipped.right * 1000) / sw,
+                                    normBottom = (clipped.bottom * 1000) / sh,
+                                    clickable = clickable,
+                                    editable = editable,
+                                    scrollable = scrollable,
+                                    checkable = checkable,
+                                    checked = checkedNow,
+                                    enabled = node.isEnabled,
+                                ),
+                            )
                         }
-                        digestNodes.add(
-                            StructuralUiSettle.DigestNode(
-                                windowType = kindName,
-                                windowLayer = win.layer,
-                                className = node.className?.toString().orEmpty(),
-                                viewId = node.viewIdResourceName.orEmpty(),
-                                text = text,
-                                contentDesc = desc,
-                                stateDesc = stateDesc,
-                                normLeft = (clipped.left * 1000) / sw,
-                                normTop = (clipped.top * 1000) / sh,
-                                normRight = (clipped.right * 1000) / sw,
-                                normBottom = (clipped.bottom * 1000) / sh,
-                                clickable = clickable,
-                                editable = editable,
-                                scrollable = scrollable,
-                                checkable = checkable,
-                                checked = checkedNow,
-                                enabled = node.isEnabled,
-                            ),
-                        )
                     }
                 }
                 val cc = node.childCount
@@ -1685,7 +1800,49 @@ class AatoAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        return StructuralUiSettle.computeNodesDigest(topPkg, digestNodes)
+        val effectivePkg = topPkg.ifBlank { lastForegroundPackage }
+        return StructuralUiSettle.DigestObservation(
+            digest = StructuralUiSettle.computeNodesDigest(effectivePkg, digestNodes),
+            packageName = effectivePkg,
+            interactiveCount = interactiveCount,
+            meaningfulCount = meaningfulCount,
+            hasLoadingIndicator = hasLoadingIndicator,
+            hasSplashOverlay = hasSplashOverlay,
+        )
+    }
+
+    /**
+     * Waits through a 3-stage Tier 1 launch gate (target window handoff -> past splash/spinner ->
+     * short structural settle) after `startActivity` for [targetPackage].
+     */
+    fun waitForAppLaunch(
+        targetPackage: String,
+        isCancelled: () -> Boolean = { false },
+    ): StructuralUiSettle.LaunchResult {
+        if (!automationProfileActive) {
+            setAutomationProfileActive(true)
+        }
+        val res = StructuralUiSettle.waitForAppLaunch(
+            targetPackage = targetPackage,
+            isCancelled = isCancelled,
+            lastEventChangeMs = { lastUiChangeEpochMs },
+            sleepMs = { dt ->
+                val t0 = System.currentTimeMillis()
+                val seq = uiEventSeq
+                awaitUiEventOrTimeout(dt, seq)
+                val elapsed = System.currentTimeMillis() - t0
+                val minGap = dt.coerceAtMost(25L)
+                if (elapsed < minGap && !isCancelled()) {
+                    runCatching { Thread.sleep(minGap - elapsed) }
+                }
+            },
+            observe = { peekStructuralObservation() },
+        )
+        Log.i(
+            "AatoUiSettle",
+            "launch pkg=$targetPackage stage=${res.stage} ready=${res.ready} settled=${res.settled} ms=${res.elapsedMs} samples=${res.samples} finalPkg=${res.finalPackage}",
+        )
+        return res
     }
 
     /**
@@ -2696,9 +2853,13 @@ class AatoAccessibilityService : AccessibilityService() {
             }
             val root = win.root ?: continue
             val stack = ArrayDeque<AccessibilityNodeInfo>()
+            val seen = HashSet<AccessibilityNodeInfo>()
             stack.addLast(root)
-            while (stack.isNotEmpty()) {
+            var visited = 0
+            while (stack.isNotEmpty() && visited < 1_500) {
                 val n = stack.removeLast()
+                if (!seen.add(n)) continue
+                visited++
                 for (i in n.childCount - 1 downTo 0) n.getChild(i)?.let { stack.addLast(it) }
                 if (!n.isVisibleToUser) continue
                 if (!isNodeScrollable(n)) continue

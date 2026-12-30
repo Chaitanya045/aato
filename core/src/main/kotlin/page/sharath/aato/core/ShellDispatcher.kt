@@ -90,6 +90,8 @@ object PhoneCli {
             if (baseTrimmed.startsWith("BLOCKED:") ||
                 baseTrimmed.startsWith("Failed ") ||
                 baseTrimmed.startsWith("Error:") ||
+                baseTrimmed.startsWith("App not found:") ||
+                baseTrimmed.startsWith("No launcher activity for") ||
                 baseTrimmed.startsWith("Wait cancelled")
             ) {
                 return res
@@ -298,14 +300,33 @@ object PhoneCli {
                 }
                 "open" -> {
                     val target = pos.joinToString(" ")
-                    val res = if (target.isBlank()) {
+                    if (target.isBlank()) {
                         SandboxExecutor.ExecResult("", "Usage: phone open <app name or package> [--snap]\n", 1)
                     } else if (target.startsWith("http://") || target.startsWith("https://")) {
-                        SandboxExecutor.ExecResult(driver.openUrl(target) + "\n")
+                        val out = driver.openUrl(target)
+                        val failed = out.startsWith("Failed ") || out.startsWith("Error:") || out.startsWith("BLOCKED:")
+                        withOptionalSnap(
+                            SandboxExecutor.ExecResult(
+                                stdout = if (failed) "" else out + "\n",
+                                stderr = if (failed) out + "\n" else "",
+                                exitCode = if (failed) 1 else 0,
+                            ),
+                        )
                     } else {
-                        SandboxExecutor.ExecResult(driver.openApp(target) + "\n")
+                        val out = driver.openApp(target)
+                        val failed = out.startsWith("App not found:") ||
+                            out.startsWith("No launcher activity for") ||
+                            out.startsWith("Could not") ||
+                            out.startsWith("Failed ") ||
+                            out.startsWith("Error:") ||
+                            out.startsWith("BLOCKED:")
+                        val res = SandboxExecutor.ExecResult(
+                            stdout = if (failed) "" else out + "\n",
+                            stderr = if (failed) out + "\n" else "",
+                            exitCode = if (failed) 1 else 0,
+                        )
+                        withOptionalSnap(res, skipSettle = out.contains("(ready"))
                     }
-                    withOptionalSnap(res)
                 }
                 "openurl" -> {
                     val url = pos.firstOrNull()

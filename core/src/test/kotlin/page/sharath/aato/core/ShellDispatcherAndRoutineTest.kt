@@ -536,11 +536,16 @@ class ShellDispatcherAndRoutineTest {
         // wait --snap must skip redundant waitForUiSettle after explicit wait
         assertEquals(3, settleCalls)
 
-        // Soft errors (Failed to / BLOCKED: / Wait cancelled) must skip settle and snap
+        // Soft errors (Failed to / BLOCKED: / Wait cancelled / App not found) must skip settle and snap
         val softErrDriver = object : SurfaceDriver by driver {
             override fun openSettingsPanel(panel: String) = "Failed to open settings panel '$panel'"
             override fun openIntent(uri: String, packageName: String?) = "BLOCKED: disallowed intent"
             override fun waitFor(ms: Long?, text: String?, packageName: String?) = "Wait cancelled"
+            override fun openApp(nameOrPackage: String) = if (nameOrPackage == "MissingApp") {
+                "App not found: MissingApp (try `phone apps` to list installed apps)"
+            } else {
+                "Opened com.ready.app (ready in 220ms)"
+            }
         }
         val rFail = PhoneCli.dispatchPhone(softErrDriver, listOf("settings", "bad", "--snap"))
         assertFalse(rFail.stdout.contains("<untrusted_screen_data"))
@@ -548,6 +553,15 @@ class ShellDispatcherAndRoutineTest {
         assertFalse(rBlocked.stdout.contains("<untrusted_screen_data"))
         val rCancel = PhoneCli.dispatchPhone(softErrDriver, listOf("wait", "500", "--snap"))
         assertFalse(rCancel.stdout.contains("<untrusted_screen_data"))
+        val rMissing = PhoneCli.dispatchPhone(softErrDriver, listOf("open", "MissingApp", "--snap"))
+        assertEquals(1, rMissing.exitCode)
+        assertTrue(rMissing.stderr.contains("App not found: MissingApp"))
+        assertFalse(rMissing.stdout.contains("<untrusted_screen_data"))
+        // Already-ready openApp skips redundant waitForUiSettle but still appends snapshot
+        val rReadyOpen = PhoneCli.dispatchPhone(softErrDriver, listOf("open", "com.ready.app", "--snap"))
+        assertEquals(0, rReadyOpen.exitCode)
+        assertTrue(rReadyOpen.stdout.contains("Opened com.ready.app (ready in 220ms)"))
+        assertTrue(rReadyOpen.stdout.contains("<untrusted_screen_data"))
         assertEquals(3, settleCalls)
     }
 }
