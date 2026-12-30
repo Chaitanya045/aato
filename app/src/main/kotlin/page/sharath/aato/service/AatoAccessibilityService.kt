@@ -107,6 +107,10 @@ class AatoAccessibilityService : AccessibilityService() {
     var automationProfileActive: Boolean = false
         private set
 
+    // Typed as Any? so API 31-32 class verification never references API 33 InputMethod directly.
+    @Volatile
+    private var imeBridge: Any? = null
+
     @Volatile
     private var bankingPromptDismissedForPkg: String? = null
 
@@ -142,6 +146,10 @@ class AatoAccessibilityService : AccessibilityService() {
         instance = this
         _connected.value = true
         val activeNow = AatoApp.instance.liveState.value.running || AatoMcpService.state.value.running
+        // Defensively restore SHOW_MODE_AUTO on connect in case a prior unclean reboot left SHOW_MODE_HIDDEN persisted.
+        if (!activeNow) {
+            runCatching { softKeyboardController.setShowMode(SHOW_MODE_AUTO) }
+        }
         setAutomationProfileActive(activeNow)
         AatoControlManager.onServiceConnected(this)
         val pending = AatoApp.instance.consumePendingPrompt()
@@ -186,11 +194,15 @@ class AatoAccessibilityService : AccessibilityService() {
             prefs.autoPauseForBankingApps ||
             prefs.hideOverlayInBankingApps
         val desiredFlags = if (active) {
-            AccessibilityServiceInfo.DEFAULT or
+            var flags = AccessibilityServiceInfo.DEFAULT or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                 AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
                 AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
+            if (Build.VERSION.SDK_INT >= 33) {
+                flags = flags or AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+            }
+            flags
         } else {
             val base = AccessibilityServiceInfo.DEFAULT
             if (needWindowsIdle) {
@@ -203,6 +215,16 @@ class AatoAccessibilityService : AccessibilityService() {
             info.flags = desiredFlags
             runCatching { serviceInfo = info }
         }
+        runCatching {
+            softKeyboardController.setShowMode(if (active) SHOW_MODE_HIDDEN else SHOW_MODE_AUTO)
+        }
+    }
+
+    @RequiresApi(33)
+    override fun onCreateInputMethod(): android.accessibilityservice.InputMethod {
+        val ime = AatoAccessibilityIme(this)
+        imeBridge = ime
+        return ime
     }
 
     private fun isRealAppPackage(pkg: String): Boolean =
@@ -430,7 +452,14 @@ class AatoAccessibilityService : AccessibilityService() {
         }
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        runCatching { softKeyboardController.setShowMode(SHOW_MODE_AUTO) }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
+        runCatching { softKeyboardController.setShowMode(SHOW_MODE_AUTO) }
+        imeBridge = null
         bankingPauseTriggered.set(false)
         bankingPromptDismissedForPkg = null
         AatoControlManager.cancelLiveBankingPromptNotification(this)
@@ -463,11 +492,16 @@ class AatoAccessibilityService : AccessibilityService() {
         var topAppPkg = ""
         var topAppLayer = Int.MIN_VALUE
         var imeVisible = false
+        val screenRect = Rect(0, 0, sw, sh)
+        val imeRect = Rect()
         val wins = windows
         if (wins != null) {
             for (w in wins) {
                 if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                    imeVisible = true
+                    w.getBoundsInScreen(imeRect)
+                    if (imeRect.width() > 0 && imeRect.height() >= 80 && Rect.intersects(imeRect, screenRect)) {
+                        imeVisible = true
+                    }
                 }
                 if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
                     val rootPkg = w.root?.packageName?.toString().orEmpty()
@@ -1920,64 +1954,211 @@ class AatoAccessibilityService : AccessibilityService() {
         if (AatoControlManager.isDeviceLocked(this)) {
             return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         }
+        if (!automationProfileActive) {
+            setAutomationProfileActive(true)
+            runCatching { Thread.sleep(45L) }
+        }
         val st = getCurrentState()
         if (policy.isBlocked(st.packageName)) return "BLOCKED: ${st.packageName} is restricted."
 
-        val node: AccessibilityNodeInfo? = if (ref.equals("@focused", ignoreCase = true)) {
-            findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
+        val (sw, sh) = screenSize()
+        val explicitRef = !ref.equals("@focused", ignoreCase = true)
+        var targetPkg = st.packageName
+        var tapBoundsForWrapper: SurfaceDriver.Bounds? = null
+
+        var targetNode: AccessibilityNodeInfo? = if (!explicitRef) {
+            findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInWindows()
         } else {
-            val mapped = refNodes[ref]
-            if (mapped != null) {
-                val pkg = refPackages[ref].orEmpty()
-                if (policy.isBlocked(pkg)) return "BLOCKED: $pkg is restricted."
-                mapped.refresh()
-                if (mapped.isEditable) mapped else findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: mapped
+            val pkg = refPackages[ref].orEmpty().ifBlank { st.packageName }
+            targetPkg = pkg
+            val label = refLabels[ref].orEmpty()
+            policy.checkActionAllowed(pkg, label, approvedForStep = false)?.let { return "BLOCKED: $it" }
+
+            val cached = refNodes[ref]
+            val cachedBounds = refBounds[ref]
+            if (cached == null && cachedBounds == null) {
+                return "Error: unknown ref $ref (run `phone snap` first)"
+            }
+            val live = cached?.takeIf { it.refresh() && it.isVisibleToUser }
+            if (live != null) {
+                if (isNodeEditable(live)) {
+                    live
+                } else {
+                    // Wrapper ref (Compose TextField / Flutter / custom search row): find editable child first,
+                    // otherwise remember live bounds to tap and focus without hijacking an unrelated field!
+                    findEditableDescendant(live, maxDepth = 4) ?: run {
+                        val r = Rect()
+                        live.getBoundsInScreen(r)
+                        tapBoundsForWrapper = ScrollHelper.clipBoundsToScreen(
+                            SurfaceDriver.Bounds(r.left, r.top, r.right, r.bottom),
+                            sw,
+                            sh,
+                        ) ?: cachedBounds
+                        live
+                    }
+                }
             } else {
-                findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditableInActiveWindow()
+                // Drifted ref recovery (same strategy as tapRef)
+                val meta = refMeta[ref]
+                var recoveredBounds = cachedBounds
+                if (meta != null && cachedBounds != null) {
+                    val liveEls = runCatching { peekLiveElementsForSnap(policy) }.getOrDefault(emptyList())
+                    val recovered = LiveTargetResolver.resolveDriftedRef(
+                        expectedUid = meta.first,
+                        expectedViewId = meta.second,
+                        expectedLabel = label,
+                        liveElements = liveEls,
+                        screenWidth = sw,
+                        screenHeight = sh,
+                        expectedBounds = cachedBounds,
+                    )
+                    if (recovered != null) {
+                        recoveredBounds = recovered.element.bounds
+                    }
+                }
+                tapBoundsForWrapper = recoveredBounds?.let { ScrollHelper.clipBoundsToScreen(it, sw, sh) ?: it }
+                null
             }
         }
-        if (node == null) return "Error: no editable field for $ref (tap the input field or run `phone snap` first)"
 
-        node.refresh()
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        var targetNode = node
-        var ok = tryVerifiedSetText(targetNode, text, clear)
+        val ime = if (Build.VERSION.SDK_INT >= 33) imeBridge as? AatoAccessibilityIme else null
+        val genBeforeFocus = if (Build.VERSION.SDK_INT >= 33) ime?.inputGeneration ?: 0L else 0L
+        val prevFocused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
 
-        if (!ok) {
-            val bounds = refBounds[ref] ?: Rect().also { node.getBoundsInScreen(it) }.let {
-                if (it.width() > 0 && it.height() > 0) SurfaceDriver.Bounds(it.left, it.top, it.right, it.bottom) else null
-            }
-            if (bounds != null) {
-                overlay.withOverlaySuspended(settleMs = 35L) {
-                    dispatchTapGesture(bounds.centerX.toFloat(), bounds.centerY.toFloat(), 65L)
-                }
-            }
-            // Poll FOCUS_INPUT every 50ms up to 350ms so WebViews / Compose / Flutter finish focusing
-            var focusedNode: AccessibilityNodeInfo? = null
-            for (poll in 0 until 7) {
+        // Ensure targetNode (or wrapper) actually holds input focus before typing
+        val needsWrapperTap = tapBoundsForWrapper != null && (targetNode == null || !isNodeEditable(targetNode))
+        val needsFocus = needsWrapperTap ||
+            targetNode == null ||
+            !targetNode.refresh() ||
+            !targetNode.isFocused ||
+            (Build.VERSION.SDK_INT >= 33 && ime?.hasLiveConnectionFor(targetPkg) != true)
+
+        if (needsFocus) {
+            if (!needsWrapperTap && targetNode != null) {
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 runCatching { Thread.sleep(50L) }
-                val candidate = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (candidate != null) {
-                    focusedNode = candidate
-                    break
-                }
             }
-            if (focusedNode != null) {
-                targetNode = focusedNode
-                ok = tryVerifiedSetText(targetNode, text, clear)
+            val focusedAfterAction = targetNode != null &&
+                targetNode.refresh() &&
+                targetNode.isFocused &&
+                (Build.VERSION.SDK_INT < 33 || ime?.hasLiveConnectionFor(targetPkg) == true)
+
+            if (!focusedAfterAction) {
+                val liveTapBounds = tapBoundsForWrapper ?: targetNode?.let { n ->
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    ScrollHelper.clipBoundsToScreen(SurfaceDriver.Bounds(r.left, r.top, r.right, r.bottom), sw, sh)
+                } ?: refBounds[ref]?.let { ScrollHelper.clipBoundsToScreen(it, sw, sh) }
+
+                if (liveTapBounds != null) {
+                    overlay.withOverlaySuspended(settleMs = 35L) {
+                        dispatchTapGesture(liveTapBounds.centerX.toFloat(), liveTapBounds.centerY.toFloat(), 65L)
+                    }
+                }
+                // Wait up to 360ms for FOCUS_INPUT or API 33+ InputMethod.onStartInput to attach
+                for (poll in 0 until 9) {
+                    runCatching { Thread.sleep(40L) }
+                    val newFocus = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    val icReady = Build.VERSION.SDK_INT >= 33 &&
+                        ime != null &&
+                        ime.hasLiveConnectionFor(targetPkg) &&
+                        (!needsWrapperTap || ime.inputGeneration != genBeforeFocus || (newFocus != null && newFocus != prevFocused))
+                    if (newFocus != null && (!needsWrapperTap || newFocus != prevFocused || icReady)) {
+                        targetNode = newFocus
+                        if (icReady || Build.VERSION.SDK_INT < 33) break
+                    } else if (icReady) {
+                        break
+                    }
+                }
             }
         }
 
-        if (!ok) {
+        if (targetNode == null && (Build.VERSION.SDK_INT < 33 || ime?.hasLiveConnectionFor(targetPkg) != true)) {
+            return "Error: no editable field for $ref (tap the input field or run `phone snap` first)"
+        }
+
+        var ok = false
+        var usedPath = ""
+
+        // Path 1 (API 33+ Primary): AccessibilityInputConnection (works natively on EditText, WebView, Compose, Flutter)
+        if (Build.VERSION.SDK_INT >= 33 && ime != null && ime.hasLiveConnectionFor(targetPkg)) {
+            targetNode?.refresh()
+            val beforeText = targetNode?.text?.toString()
+            val beforeHint = targetNode?.isShowingHintText == true
+            val hintText = targetNode?.hintText?.toString()
+            val isPwd = targetNode?.isPassword == true
+            val expectedAfter = if (clear || isPwd) {
+                text
+            } else {
+                TextInputHelper.resolveTextForSetText(beforeText, hintText, beforeHint, text, clear = false, isPassword = false)
+            }
+            val dispatched = ime.commitTextToFocused(text = text, clear = clear, expectedPackage = targetPkg)
+            if (dispatched) {
+                // Verify via surrounding text or node refresh (up to 120ms) without double-typing on success
+                if (isPwd) {
+                    ok = true
+                } else {
+                    for (attempt in 0 until 4) {
+                        if (attempt > 0) runCatching { Thread.sleep(40L) }
+                        val surr = ime.currentSurroundingText()
+                        if (surr != null && TextInputHelper.didSetTextApply(
+                                beforeText = beforeText,
+                                beforeShowingHint = beforeHint,
+                                afterText = surr,
+                                afterShowingHint = false,
+                                requestedText = expectedAfter,
+                                clear = clear,
+                                isPassword = false,
+                                hintText = hintText,
+                            )
+                        ) {
+                            ok = true
+                            break
+                        }
+                        if (targetNode != null && targetNode.refresh()) {
+                            if (TextInputHelper.didSetTextApply(
+                                    beforeText = beforeText,
+                                    beforeShowingHint = beforeHint,
+                                    afterText = targetNode.text?.toString(),
+                                    afterShowingHint = targetNode.isShowingHintText,
+                                    requestedText = expectedAfter,
+                                    clear = clear,
+                                    isPassword = false,
+                                    hintText = hintText,
+                                )
+                            ) {
+                                ok = true
+                                break
+                            }
+                        }
+                    }
+                    // If node readback is opaque (e.g. Flutter canvas) and surrounding text matched or wasn't stale, trust IC commit
+                    if (!ok && targetNode == null) ok = true
+                }
+                if (ok) usedPath = "ime"
+            }
+        }
+
+        // Path 2 (API 31-32 or IC fallback): Verified ACTION_SET_TEXT
+        if (!ok && targetNode != null) {
+            ok = tryVerifiedSetText(targetNode, text, clear)
+            if (ok) usedPath = "set_text"
+        }
+
+        // Path 3 (Last resort when non-empty text failed both IC & ACTION_SET_TEXT): Safe clipboard ACTION_PASTE
+        if (!ok && text.isNotEmpty() && targetNode != null) {
             targetNode.refresh()
-            val canPaste = targetNode.isEditable ||
-                targetNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE } ||
-                targetNode.className?.toString()?.contains("EditText") == true
+            val beforeText = targetNode.text?.toString()
+            val beforeHint = targetNode.isShowingHintText
+            val hintText = targetNode.hintText?.toString()
+            val isPwd = targetNode.isPassword
+            val canPaste = isNodeEditable(targetNode) ||
+                targetNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }
             if (canPaste) {
                 val existingLen = TextInputHelper.effectiveTextLength(
-                    text = targetNode.text?.toString(),
-                    hintText = targetNode.hintText?.toString(),
-                    isShowingHintText = targetNode.isShowingHintText,
+                    text = beforeText,
+                    hintText = hintText,
+                    isShowingHintText = beforeHint,
                 )
                 if (existingLen > 0) {
                     val selArgs = Bundle().apply {
@@ -1990,6 +2171,7 @@ class AatoAccessibilityService : AccessibilityService() {
                         }
                     }
                     targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                    runCatching { Thread.sleep(25L) }
                 }
 
                 val priorPending = pendingClipboardCleanup.getAndSet(null)
@@ -2019,32 +2201,105 @@ class AatoAccessibilityService : AccessibilityService() {
                 val setReady = clipSetLatch.await(1, TimeUnit.SECONDS) && clipSetOk.get()
 
                 if (setReady) {
-                    ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-
-                    val prior = priorRef.get()
-                    lateinit var entry: PendingClipboardRestore
-                    val cleanup = Runnable {
-                        pendingClipboardCleanup.compareAndSet(entry, null)
-                        runCatching {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            if (prior != null) {
-                                cm.setPrimaryClip(prior)
-                            } else {
-                                cm.clearPrimaryClip()
+                    val pasteAccepted = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    if (pasteAccepted) {
+                        if (isPwd) {
+                            ok = true
+                        } else {
+                            val expected = TextInputHelper.resolveTextForSetText(beforeText, hintText, beforeHint, text, clear, false)
+                            for (attempt in 0 until 4) {
+                                if (attempt > 0) runCatching { Thread.sleep(30L) }
+                                targetNode.refresh()
+                                if (TextInputHelper.didSetTextApply(
+                                        beforeText = beforeText,
+                                        beforeShowingHint = beforeHint,
+                                        afterText = targetNode.text?.toString(),
+                                        afterShowingHint = targetNode.isShowingHintText,
+                                        requestedText = expected,
+                                        clear = clear,
+                                        isPassword = false,
+                                        hintText = hintText,
+                                    )
+                                ) {
+                                    ok = true
+                                    break
+                                }
                             }
                         }
+                        if (ok) usedPath = "paste"
                     }
-                    entry = PendingClipboardRestore(cleanup, prior)
-                    pendingClipboardCleanup.getAndSet(entry)?.let { ui.removeCallbacks(it.runnable) }
-                    ui.postDelayed(cleanup, 450L)
+
+                    // Restore original clipboard ONLY when readable (never call clearPrimaryClip when background
+                    // Android 10+ denied primaryClip read and returned null, which would wipe the user's clipboard!).
+                    val prior = priorRef.get()
+                    if (prior != null) {
+                        lateinit var entry: PendingClipboardRestore
+                        val cleanup = Runnable {
+                            pendingClipboardCleanup.compareAndSet(entry, null)
+                            runCatching {
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(prior)
+                            }
+                        }
+                        entry = PendingClipboardRestore(cleanup, prior)
+                        pendingClipboardCleanup.getAndSet(entry)?.let { ui.removeCallbacks(it.runnable) }
+                        ui.postDelayed(cleanup, 450L)
+                    }
                 }
             }
         }
 
-        if (ok && submit) {
-            targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        if (!ok) {
+            return "Failed to type into $ref (try tapping it first)"
         }
-        return if (ok) "Typed into $ref" else "Failed to type into $ref (try tapping it first)"
+
+        if (submit) {
+            runCatching { Thread.sleep(55L) }
+            val (subOk, subLabel) = submitFocusedEditor(targetNode, targetPkg)
+            return if (subOk) {
+                "Typed and submitted into $ref ($usedPath/$subLabel)"
+            } else {
+                "Failed to submit after typing into $ref"
+            }
+        }
+        return if (clear && text.isEmpty()) "Cleared $ref ($usedPath)" else "Typed into $ref ($usedPath)"
+    }
+
+    private fun submitFocusedEditor(targetNode: AccessibilityNodeInfo?, expectedPkg: String?): Pair<Boolean, String> {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val ime = imeBridge as? AatoAccessibilityIme
+            if (ime != null && ime.hasLiveConnectionFor(expectedPkg)) {
+                val res = ime.submitFocused(expectedPkg)
+                if (res.dispatched) return true to res.label
+            }
+        }
+        val focusNode = targetNode?.takeIf { it.refresh() } ?: findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focusNode != null && focusNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+            return true to "ACTION_IME_ENTER"
+        }
+        return false to "NONE"
+    }
+
+    private fun isNodeEditable(n: AccessibilityNodeInfo): Boolean =
+        n.isEditable ||
+            n.className?.toString()?.contains("EditText") == true ||
+            n.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+
+    private fun findEditableDescendant(root: AccessibilityNodeInfo, maxDepth: Int): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 80) {
+            val (n, d) = queue.removeFirst()
+            visited++
+            if (d > 0 && n.isVisibleToUser && isNodeEditable(n)) return n
+            if (d < maxDepth) {
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.addLast(it to d + 1) }
+                }
+            }
+        }
+        return null
     }
 
     private fun tryVerifiedSetText(targetNode: AccessibilityNodeInfo, text: String, clear: Boolean): Boolean {
@@ -2068,9 +2323,9 @@ class AatoAccessibilityService : AccessibilityService() {
         if (!accepted) return false
         if (isPwd) return true
 
-        // Poll up to 75ms (0ms, 25ms, 50ms, 75ms) so async Compose / WebView / Flutter AX trees
-        // finish committing ACTION_SET_TEXT before declaring a silent no-op and falling back to paste.
-        for (attempt in 0 until 4) {
+        // Poll up to 125ms (0, 25, 50, 75, 100, 125ms) so async Compose / WebView / Flutter AX trees
+        // finish committing ACTION_SET_TEXT before declaring a silent no-op and falling back.
+        for (attempt in 0 until 6) {
             if (attempt > 0) runCatching { Thread.sleep(25L) }
             targetNode.refresh()
             if (TextInputHelper.didSetTextApply(
@@ -2090,17 +2345,27 @@ class AatoAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun findFirstEditableInActiveWindow(): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.addLast(root)
-        while (stack.isNotEmpty()) {
-            val n = stack.removeLast()
-            if (n.isVisibleToUser && (n.isEditable || n.className?.toString()?.contains("EditText") == true)) {
-                return n
+    private fun findFirstEditableInWindows(): AccessibilityNodeInfo? {
+        val wins = (windows ?: emptyList())
+            .filter {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                    (it.type == AccessibilityWindowInfo.TYPE_SYSTEM && it.isFocused)
             }
-            for (i in n.childCount - 1 downTo 0) {
-                n.getChild(i)?.let { stack.addLast(it) }
+            .sortedWith(compareByDescending<AccessibilityWindowInfo> { it.layer }.thenByDescending { it.isFocused })
+        val roots = wins.mapNotNull { it.root }.ifEmpty { listOfNotNull(rootInActiveWindow) }
+        for (root in roots) {
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.addLast(root)
+            var visited = 0
+            while (stack.isNotEmpty() && visited < 400) {
+                val n = stack.removeLast()
+                visited++
+                if (n.isVisibleToUser && isNodeEditable(n)) {
+                    return n
+                }
+                for (i in n.childCount - 1 downTo 0) {
+                    n.getChild(i)?.let { stack.addLast(it) }
+                }
             }
         }
         return null
@@ -2370,8 +2635,7 @@ class AatoAccessibilityService : AccessibilityService() {
             "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
             "notifications" -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
             "quick_settings" -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-            "enter" -> findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) == true
+            "enter" -> submitFocusedEditor(null, getCurrentState().packageName).first
             else -> return "Unsupported key: $key (use back|home|recents|notifications|enter)"
         }
         return if (ok) "Pressed $key" else "Failed key $key"

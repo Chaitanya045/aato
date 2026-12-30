@@ -10,6 +10,7 @@ import page.sharath.aato.core.ChatHistoryCli
 import page.sharath.aato.core.MidChainGuard
 import page.sharath.aato.core.PhoneCli
 import page.sharath.aato.core.SandboxExecutor
+import page.sharath.aato.core.ShellCommandParser
 import page.sharath.aato.core.SurfaceDriver
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -245,16 +246,9 @@ json() { _aato_ipc json "${d}@"; }
     }
 
     private fun tryFastPathChain(cmd: String): SandboxExecutor.ExecResult? {
-        // Only fast-path when there are no pipes, redirects, subshells, variables, semicolons, or newlines
-        if (cmd.contains('|') || cmd.contains('>') || cmd.contains('<') ||
-            cmd.contains(';') || cmd.contains('\n') || cmd.contains('$') || cmd.contains('`')
-        ) return null
-        // Reject background `&` (single ampersand) while allowing `&&` chains
-        val parts = splitByLogicalAnd(cmd) ?: return null
-        if (parts.isEmpty()) return null
-
-        val parsed = parts.map { tokenizeSimple(it) }
-        if (parsed.any { it.isEmpty() || (it[0] != "phone" && it[0] != "data" && it[0] != "history") }) return null
+        val chain = ShellCommandParser.parseFastPathChain(cmd) ?: return null
+        val parts = chain.segments
+        val parsed = chain.tokens
 
         val outBuf = StringBuilder()
         val errBuf = StringBuilder()
@@ -312,63 +306,5 @@ json() { _aato_ipc json "${d}@"; }
             app.liveState.value.runningChatId ?: app.chats.activeChatId.value
         }.getOrNull()
         return ChatHistoryCli.dispatch(chatsDir, args, currentChatId = currentId)
-    }
-
-    private fun splitByLogicalAnd(cmd: String): List<String>? {
-        val parts = mutableListOf<String>()
-        val cur = StringBuilder()
-        var quote: Char? = null
-        var i = 0
-        while (i < cmd.length) {
-            val ch = cmd[i]
-            when {
-                quote != null -> {
-                    if (ch == quote) quote = null
-                    cur.append(ch)
-                }
-                ch == '\'' || ch == '"' -> {
-                    quote = ch
-                    cur.append(ch)
-                }
-                ch == '&' -> {
-                    if (i + 1 < cmd.length && cmd[i + 1] == '&') {
-                        val seg = cur.toString().trim()
-                        if (seg.isEmpty()) return null
-                        parts.add(seg)
-                        cur.clear()
-                        i += 2
-                        continue
-                    } else {
-                        return null // single '&' background operator -> fall back to sh
-                    }
-                }
-                else -> cur.append(ch)
-            }
-            i++
-        }
-        if (quote != null) return null
-        val tail = cur.toString().trim()
-        if (tail.isEmpty()) return null
-        parts.add(tail)
-        return parts
-    }
-
-    private fun tokenizeSimple(cmd: String): List<String> {
-        val out = mutableListOf<String>()
-        val cur = StringBuilder()
-        var quote: Char? = null
-        for (ch in cmd) {
-            when {
-                quote != null -> if (ch == quote) quote = null else cur.append(ch)
-                ch == '\'' || ch == '"' -> quote = ch
-                ch.isWhitespace() -> if (cur.isNotEmpty()) {
-                    out.add(cur.toString())
-                    cur.clear()
-                }
-                else -> cur.append(ch)
-            }
-        }
-        if (cur.isNotEmpty()) out.add(cur.toString())
-        return out
     }
 }

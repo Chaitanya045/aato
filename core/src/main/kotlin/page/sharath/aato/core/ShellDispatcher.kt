@@ -36,20 +36,50 @@ object PhoneCli {
         val rest = args.drop(1)
         val flags = mutableMapOf<String, String>()
         val pos = mutableListOf<String>()
-        var i = 0
-        while (i < rest.size) {
-            val a = rest[i]
-            when (a) {
-                "--all", "--clear", "--submit", "--long", "--snap", "--exact", "--scroll" ->
-                    flags[a.removePrefix("--")] = "true"
-                "--text", "--app", "--ms", "--width", "--quality", "--dir", "--max", "--pkg", "--ref" -> {
-                    if (i + 1 < rest.size) {
-                        flags[a.removePrefix("--")] = rest[++i]
-                    }
+        if (sub == "type") {
+            // Restrict `phone type` flag parsing strictly to type's own flags (`--clear`, `--submit`, `--snap`)
+            // and support `--` end-of-options so unrelated flags (`--dir`, `--text`) inside typed text are preserved.
+            val typeFlags = setOf("--clear", "--submit", "--snap")
+            val items = rest.toMutableList()
+            val leadingEnd = items.indexOf("--")
+            if (leadingEnd >= 0) {
+                for (tok in items.subList(0, leadingEnd)) {
+                    if (tok in typeFlags) flags[tok.removePrefix("--")] = "true" else pos.add(tok)
                 }
-                else -> pos.add(a)
+                pos.addAll(items.subList(leadingEnd + 1, items.size))
+            } else {
+                // Consume trailing type flags first so `phone type @e1 "text" --clear --submit` works cleanly
+                while (items.isNotEmpty() && items.last() in typeFlags) {
+                    flags[items.removeAt(items.lastIndex).removePrefix("--")] = "true"
+                }
+                // Consume leading type flags (before or right after explicit @ref)
+                var idx = 0
+                if (idx < items.size && TextInputHelper.isExplicitTargetRef(items[idx])) {
+                    pos.add(items[idx++])
+                }
+                while (idx < items.size && items[idx] in typeFlags) {
+                    flags[items[idx++].removePrefix("--")] = "true"
+                }
+                while (idx < items.size) {
+                    pos.add(items[idx++])
+                }
             }
-            i++
+        } else {
+            var i = 0
+            while (i < rest.size) {
+                val a = rest[i]
+                when (a) {
+                    "--all", "--clear", "--submit", "--long", "--snap", "--exact", "--scroll" ->
+                        flags[a.removePrefix("--")] = "true"
+                    "--text", "--app", "--ms", "--width", "--quality", "--dir", "--max", "--pkg", "--ref" -> {
+                        if (i + 1 < rest.size) {
+                            flags[a.removePrefix("--")] = rest[++i]
+                        }
+                    }
+                    else -> pos.add(a)
+                }
+                i++
+            }
         }
 
         val wantSnap = flags["snap"] == "true"
@@ -58,7 +88,8 @@ object PhoneCli {
             if (!wantSnap || res.exitCode != 0) return res
             val baseTrimmed = res.stdout.trimStart()
             if (baseTrimmed.startsWith("BLOCKED:") ||
-                baseTrimmed.startsWith("Failed to ") ||
+                baseTrimmed.startsWith("Failed ") ||
+                baseTrimmed.startsWith("Error:") ||
                 baseTrimmed.startsWith("Wait cancelled")
             ) {
                 return res
@@ -197,22 +228,29 @@ object PhoneCli {
                     }
                 }
                 "type" -> {
-                    val res = if (pos.isEmpty()) {
+                    val isClear = flags["clear"] == "true"
+                    val isSubmit = flags["submit"] == "true"
+                    val res = if (pos.isEmpty() && !isClear) {
                         SandboxExecutor.ExecResult("", "Usage: phone type <@ref|@focused> <text...> [--clear] [--submit] [--snap]\n", 1)
                     } else {
-                        val hasExplicitRef = pos[0].startsWith("@")
+                        val hasExplicitRef = pos.isNotEmpty() && TextInputHelper.isExplicitTargetRef(pos[0])
                         val ref = if (hasExplicitRef) pos[0] else "@focused"
                         val text = (if (hasExplicitRef) pos.drop(1) else pos).joinToString(" ")
-                        if (text.isEmpty()) {
+                        if (text.isEmpty() && !isClear) {
                             SandboxExecutor.ExecResult("", "Usage: phone type <@ref|@focused> <text...> [--clear] [--submit] [--snap]\n", 1)
                         } else {
                             val out = driver.typeInto(
                                 ref = ref,
                                 text = text,
-                                clear = flags["clear"] == "true",
-                                submit = flags["submit"] == "true",
+                                clear = isClear,
+                                submit = isSubmit,
                             )
-                            SandboxExecutor.ExecResult(out + "\n")
+                            val failed = out.startsWith("Failed ") || out.startsWith("Error:") || out.startsWith("BLOCKED:")
+                            SandboxExecutor.ExecResult(
+                                stdout = if (failed) "" else out + "\n",
+                                stderr = if (failed) out + "\n" else "",
+                                exitCode = if (failed) 1 else 0,
+                            )
                         }
                     }
                     withOptionalSnap(res)
@@ -249,7 +287,14 @@ object PhoneCli {
                 "key" -> {
                     val key = pos.getOrNull(0)
                         ?: return SandboxExecutor.ExecResult("", "Usage: phone key <back|home|recents|notifications|enter> [--snap]\n", 1)
-                    withOptionalSnap(SandboxExecutor.ExecResult(driver.pressKey(key) + "\n"))
+                    val out = driver.pressKey(key)
+                    val failed = out.startsWith("Failed ") || out.startsWith("Unsupported ") || out.startsWith("BLOCKED:")
+                    val res = SandboxExecutor.ExecResult(
+                        stdout = if (failed) "" else out + "\n",
+                        stderr = if (failed) out + "\n" else "",
+                        exitCode = if (failed) 1 else 0,
+                    )
+                    withOptionalSnap(res)
                 }
                 "open" -> {
                     val target = pos.joinToString(" ")
