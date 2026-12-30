@@ -25,10 +25,12 @@ import android.view.inputmethod.EditorInfo
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Button
+import android.widget.Chronometer
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
@@ -74,17 +76,38 @@ class TortureActivity : Activity() {
     }
 
     private var activeDialog: Dialog? = null
+    private val scheduledCallbacks = mutableListOf<Runnable>()
+
+    private fun clearScheduledCallbacks() {
+        for (r in scheduledCallbacks) {
+            rootBox.removeCallbacks(r)
+        }
+        scheduledCallbacks.clear()
+    }
+
+    private fun postTracked(delayMs: Long, action: () -> Unit) {
+        val r = Runnable { action() }
+        scheduledCallbacks.add(r)
+        rootBox.postDelayed(r, delayMs)
+    }
 
     private fun handleModeIntent(intent: Intent?) {
+        clearScheduledCallbacks()
         activeDialog?.dismiss()
         activeDialog = null
-        currentMode = intent?.getStringExtra("mode")?.ifBlank { "bank_obscured" } ?: "bank_obscured"
+        val fileMode = runCatching {
+            File(filesDir, "next_launch_mode.txt").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+        }.getOrDefault("")
+        currentMode = intent?.getStringExtra("mode")?.ifBlank { null }
+            ?: fileMode.ifBlank { null }
+            ?: "bank_obscured"
         events.clear()
         writeEventsFile()
         renderMode(currentMode)
     }
 
     override fun onDestroy() {
+        clearScheduledCallbacks()
         activeDialog?.dismiss()
         activeDialog = null
         super.onDestroy()
@@ -146,12 +169,17 @@ class TortureActivity : Activity() {
             "strict_ime_search" -> buildStrictImeSearchScreen()
             "webview_form_submit" -> buildWebViewFormSubmitScreen()
             "multi_field_wrapper" -> buildMultiFieldWrapperScreen()
+            "cold_splash_load" -> buildColdSplashLoadScreen()
+            "async_tap_loader" -> buildAsyncTapLoaderScreen()
+            "live_ticker_and_deep_tree" -> buildLiveTickerAndDeepTreeScreen()
             else -> buildBankObscuredScreen()
         }
 
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(statusBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            if (mode != "cold_splash_load") {
+                addView(statusBanner, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
             addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         rootBox.addView(page, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -1158,5 +1186,291 @@ class TortureActivity : Activity() {
             setTextColor(Color.parseColor("#111827"))
         })
         return col
+    }
+
+    /**
+     * Simulates a slow cold-starting app:
+     *  - 0..900ms: brand splash screen (0 text / 0 interactive nodes)
+     *  - 900..2000ms: full-screen indeterminate ProgressBar ("Loading orders…", 0 interactive nodes)
+     *  - 2000ms+: interactive order screen with "Confirm Pickup" and "Track Courier"
+     */
+    private fun buildColdSplashLoadScreen(): View {
+        val host = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#09090B"))
+        }
+        val logoBlock = View(this).apply {
+            setBackgroundColor(Color.parseColor("#2563EB"))
+        }
+        host.addView(
+            logoBlock,
+            FrameLayout.LayoutParams(dp(96), dp(96)).apply { gravity = Gravity.CENTER },
+        )
+
+        postTracked(900L) {
+            host.removeAllViews()
+            host.setBackgroundColor(Color.parseColor("#F5F6FA"))
+            val loadingCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(24), dp(24), dp(24))
+            }
+            loadingCol.addView(
+                ProgressBar(this).apply { isIndeterminate = true },
+                LinearLayout.LayoutParams(dp(56), dp(56)),
+            )
+            loadingCol.addView(
+                TextView(this).apply {
+                    text = "Loading orders…"
+                    textSize = 16f
+                    setTextColor(Color.parseColor("#4B5563"))
+                    setPadding(0, dp(16), 0, 0)
+                },
+            )
+            host.addView(loadingCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+
+        postTracked(2_000L) {
+            host.removeAllViews()
+            host.setBackgroundColor(Color.parseColor("#F5F6FA"))
+            val feed = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(48), dp(20), dp(20))
+            }
+            feed.addView(TextView(this).apply {
+                text = "Orders Ready"
+                textSize = 22f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(0, 0, 0, dp(12))
+            })
+            feed.addView(TextView(this).apply {
+                text = "Order #4821 · Ramen Bowl ($18)"
+                textSize = 16f
+                setTextColor(Color.parseColor("#374151"))
+                setPadding(0, 0, 0, dp(20))
+            })
+            feed.addView(
+                Button(this).apply {
+                    text = "Confirm Pickup"
+                    setBackgroundColor(Color.parseColor("#111827"))
+                    setTextColor(Color.WHITE)
+                    setOnClickListener {
+                        record("COLD_LAUNCH_CONFIRMED", "order_4821")
+                        text = "Pickup Confirmed ✓"
+                    }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(12) },
+            )
+            feed.addView(
+                Button(this).apply {
+                    text = "Track Courier"
+                    setBackgroundColor(Color.parseColor("#E5E7EB"))
+                    setTextColor(Color.parseColor("#111827"))
+                    setOnClickListener {
+                        record("COLD_LAUNCH_TRACKED", "order_4821")
+                    }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)),
+            )
+            host.addView(feed, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            record("COLD_LAUNCH_READY", "orders_ready")
+        }
+
+        return host
+    }
+
+    /**
+     * Simulates tapping a button that shows an async loading spinner for 700ms before mounting
+     * real actionable results ("Claim $20 Coupon" + deal rows).
+     */
+    private fun buildAsyncTapLoaderScreen(): View {
+        val host = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        host.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        fun showInitial() {
+            body.removeAllViews()
+            body.addView(TextView(this).apply {
+                text = "Member Deals"
+                textSize = 20f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(0, 0, 0, dp(16))
+            })
+            body.addView(
+                Button(this).apply {
+                    text = "Load Deals"
+                    setBackgroundColor(Color.parseColor("#111827"))
+                    setTextColor(Color.WHITE)
+                    setOnClickListener {
+                        record("DEALS_LOAD_STARTED", "spinner_700ms")
+                        body.removeAllViews()
+                        body.addView(
+                            ProgressBar(this@TortureActivity).apply { isIndeterminate = true },
+                            LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                                gravity = Gravity.CENTER_HORIZONTAL
+                                topMargin = dp(40)
+                            },
+                        )
+                        body.addView(TextView(this@TortureActivity).apply {
+                            text = "Fetching live deals…"
+                            textSize = 15f
+                            gravity = Gravity.CENTER_HORIZONTAL
+                            setTextColor(Color.parseColor("#6B7280"))
+                            setPadding(0, dp(12), 0, 0)
+                        })
+                        postTracked(700L) {
+                            body.removeAllViews()
+                            body.addView(TextView(this@TortureActivity).apply {
+                                text = "Live Deals Unlocked"
+                                textSize = 20f
+                                setTextColor(Color.parseColor("#111827"))
+                                setPadding(0, 0, 0, dp(12))
+                            })
+                            body.addView(
+                                Button(this@TortureActivity).apply {
+                                    text = "Claim $20 Coupon"
+                                    setBackgroundColor(Color.parseColor("#059669"))
+                                    setTextColor(Color.WHITE)
+                                    setOnClickListener {
+                                        record("DEALS_COUPON_CLAIMED", "coupon_20")
+                                        text = "Coupon Claimed ✓"
+                                    }
+                                },
+                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(12) },
+                            )
+                            for (i in 1..6) {
+                                body.addView(TextView(this@TortureActivity).apply {
+                                    text = "Deal #$i · Save ${i * 5}% today"
+                                    textSize = 14f
+                                    setTextColor(Color.parseColor("#374151"))
+                                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                                })
+                            }
+                            record("DEALS_LOADED", "6_deals")
+                        }
+                    }
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)),
+            )
+        }
+        showInitial()
+        return host
+    }
+
+    /**
+     * Deep 240+ node view tree combined with continuous noisy determinate ProgressBar +
+     * Chronometer + relative-time clock updates every 100-150ms. Exercises both API 33+
+     * uninterruptible DFS prefetch speed and noisy-ticker settle immunity.
+     */
+    private fun buildLiveTickerAndDeepTreeScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val clockLabel = TextView(this).apply {
+            text = "Updated 1s ago · 10:04:01"
+            textSize = 13f
+            setTextColor(Color.parseColor("#4B5563"))
+        }
+        val chrono = Chronometer(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#6B7280"))
+            setPadding(dp(12), 0, 0, 0)
+            start()
+        }
+        headerRow.addView(clockLabel)
+        headerRow.addView(chrono)
+        outer.addView(headerRow)
+
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            this.progress = 10
+        }
+        outer.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(14)).apply {
+            topMargin = dp(8)
+            bottomMargin = dp(10)
+        })
+
+        var tick = 1
+        val ticker = object : Runnable {
+            override fun run() {
+                tick++
+                progress.progress = (tick * 3) % 100
+                val sec = tick % 60
+                clockLabel.text = "Updated ${tick}s ago · 10:04:${sec.toString().padStart(2, '0')}"
+                rootBox.postDelayed(this, 100L)
+            }
+        }
+        scheduledCallbacks.add(ticker)
+        rootBox.postDelayed(ticker, 100L)
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val promoBtn = Button(this).apply {
+            text = "Apply Promo"
+            setBackgroundColor(Color.parseColor("#111827"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                record("TICKER_PROMO_APPLIED", "SAVE15")
+                text = "Promo Applied ✓"
+            }
+        }
+        val checkoutBtn = Button(this).apply {
+            text = "Checkout Now"
+            setBackgroundColor(Color.parseColor("#2563EB"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                record("TICKER_CHECKOUT_CLICKED", "ok")
+                text = "Checked Out ✓"
+            }
+        }
+        btnRow.addView(promoBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
+        btnRow.addView(checkoutBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        outer.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
+
+        // Deep nested catalog (60 cards x 4 children = 240+ view nodes)
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (i in 1..60) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                isClickable = true
+                setOnClickListener { record("CATALOG_ITEM_CLICKED", "item_$i") }
+            }
+            val metaRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            metaRow.addView(TextView(this).apply {
+                text = "Catalog Item #$i"
+                textSize = 14f
+                setTextColor(Color.parseColor("#111827"))
+            })
+            metaRow.addView(TextView(this).apply {
+                text = "  $${10 + i}.00"
+                textSize = 13f
+                setTextColor(Color.parseColor("#059669"))
+            })
+            card.addView(metaRow)
+            card.addView(TextView(this).apply {
+                text = "In stock · Express delivery for order batch $i"
+                textSize = 12f
+                setTextColor(Color.parseColor("#6B7280"))
+            })
+            list.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            })
+        }
+        scroll.addView(list)
+        outer.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return outer
     }
 }

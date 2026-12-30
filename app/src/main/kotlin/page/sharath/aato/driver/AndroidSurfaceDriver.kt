@@ -1,10 +1,12 @@
 package page.sharath.aato.driver
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -12,7 +14,9 @@ import android.os.Looper
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.util.Log
+import androidx.core.content.ContextCompat
 import page.sharath.aato.AatoApp
+import page.sharath.aato.core.AppCatalogHelper
 import page.sharath.aato.core.MidChainGuard
 import page.sharath.aato.core.StructuralUiSettle
 import page.sharath.aato.core.SurfaceDriver
@@ -233,13 +237,98 @@ class AndroidSurfaceDriver(
     override fun replyNotification(key: String, text: String): String =
         AatoNotificationListener.replyToKey(key, text)
 
+    companion object {
+        private const val APP_CACHE_TTL_MS = 5 * 60 * 1_000L
+        private val appCacheLock = Any()
+
+        @Volatile
+        private var cachedInstalledApps: List<SurfaceDriver.AppInfo>? = null
+
+        @Volatile
+        private var cachedInstalledAppsAtMs: Long = 0L
+
+        @Volatile
+        private var packageInvalidatorRegistered: Boolean = false
+
+        private fun invalidateInstalledAppsCache() {
+            cachedInstalledApps = null
+            cachedInstalledAppsAtMs = 0L
+        }
+
+        private fun ensurePackageInvalidator(context: Context) {
+            if (packageInvalidatorRegistered) return
+            synchronized(appCacheLock) {
+                if (packageInvalidatorRegistered) return
+                val appCtx = context.applicationContext
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(c: Context?, intent: Intent?) {
+                        invalidateInstalledAppsCache()
+                    }
+                }
+                val pkgFilter = IntentFilter().apply {
+                    addAction(Intent.ACTION_PACKAGE_ADDED)
+                    addAction(Intent.ACTION_PACKAGE_REMOVED)
+                    addAction(Intent.ACTION_PACKAGE_CHANGED)
+                    addAction(Intent.ACTION_PACKAGE_REPLACED)
+                    addDataScheme("package")
+                }
+                val localeFilter = IntentFilter(Intent.ACTION_LOCALE_CHANGED)
+                runCatching {
+                    ContextCompat.registerReceiver(appCtx, receiver, pkgFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    ContextCompat.registerReceiver(appCtx, receiver, localeFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    packageInvalidatorRegistered = true
+                }
+            }
+        }
+    }
+
+    private fun getCachedInstalledApps(): List<SurfaceDriver.AppInfo> {
+        ensurePackageInvalidator(context)
+        val now = System.currentTimeMillis()
+        val existing = cachedInstalledApps
+        if (existing != null && (now - cachedInstalledAppsAtMs) < APP_CACHE_TTL_MS) {
+            return existing
+        }
+        return synchronized(appCacheLock) {
+            val fresh = cachedInstalledApps
+            val checkNow = System.currentTimeMillis()
+            if (fresh != null && (checkNow - cachedInstalledAppsAtMs) < APP_CACHE_TTL_MS) {
+                return@synchronized fresh
+            }
+            val pm = context.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val seen = HashSet<String>(128)
+            val built = ArrayList<SurfaceDriver.AppInfo>(128)
+            for (ri in pm.queryIntentActivities(mainIntent, 0)) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (!seen.add(pkg)) continue
+                val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
+                built.add(SurfaceDriver.AppInfo(pkg, label))
+            }
+            cachedInstalledApps = built
+            cachedInstalledAppsAtMs = System.currentTimeMillis()
+            built
+        }
+    }
+
+    private fun buildLaunchIntent(pkg: String): Intent? {
+        val pm = context.packageManager
+        pm.getLaunchIntentForPackage(pkg)?.let { return it }
+        val mainIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage(pkg)
+        val ri = pm.resolveActivity(mainIntent, 0) ?: return null
+        return Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setClassName(ri.activityInfo.packageName, ri.activityInfo.name)
+    }
+
     override fun openApp(nameOrPackage: String): String {
         val query = nameOrPackage.trim()
         if (app.policy.isBlocked(query)) {
             return "BLOCKED: Refusing to open $query (blocked by safety policy)."
         }
-        val pm = context.packageManager
-        val resolvedPkg = if (query.contains('.') && pm.getLaunchIntentForPackage(query) != null) {
+        val resolvedPkg = if (query.contains('.') && buildLaunchIntent(query) != null) {
             query
         } else {
             listApps(query).firstOrNull()?.packageName
@@ -248,11 +337,27 @@ class AndroidSurfaceDriver(
         if (app.policy.isBlocked(resolvedPkg)) {
             return "BLOCKED: Refusing to open $resolvedPkg (blocked by safety policy)."
         }
-        val intent = pm.getLaunchIntentForPackage(resolvedPkg)
+        val intent = buildLaunchIntent(resolvedPkg)
             ?: return "No launcher activity for $resolvedPkg"
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        return "Opened $resolvedPkg"
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        val launchErr = runCatching {
+            context.startActivity(intent)
+            null
+        }.getOrElse { t -> t.message ?: t.javaClass.simpleName }
+        if (launchErr != null) {
+            return "Could not open $resolvedPkg: $launchErr"
+        }
+
+        val svc = AatoAccessibilityService.instance
+        if (svc == null || AatoControlManager.isDeviceLocked(context)) {
+            return "Opened $resolvedPkg"
+        }
+        val lr = svc.waitForAppLaunch(resolvedPkg) { cancelled }
+        return when {
+            lr.stage == "cancelled" -> "Open cancelled"
+            lr.ready -> "Opened $resolvedPkg (ready in ${lr.elapsedMs}ms)"
+            else -> "Opened $resolvedPkg (${lr.stage} in ${lr.elapsedMs}ms)"
+        }
     }
 
     override fun openUrl(url: String): String {
@@ -263,39 +368,12 @@ class AndroidSurfaceDriver(
         return "Opened $url"
     }
 
-    override fun listApps(query: String?): List<SurfaceDriver.AppInfo> {
-        val pm = context.packageManager
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val list = pm.queryIntentActivities(mainIntent, 0)
-            .map {
-                val pkg = it.activityInfo.packageName
-                val label = it.loadLabel(pm).toString()
-                SurfaceDriver.AppInfo(pkg, label)
-            }
-            .distinctBy { it.packageName }
-            .filter { !app.policy.isBlocked(it.packageName) }
-
-        if (query.isNullOrBlank()) {
-            return list.sortedBy { it.label.lowercase() }
-        }
-        val q = query.trim().lowercase()
-        val qCompact = q.replace(Regex("\\s+"), "")
-        return list.mapNotNull { info ->
-            val lbl = info.label.lowercase()
-            val lblCompact = lbl.replace(Regex("\\s+"), "")
-            val pkg = info.packageName.lowercase()
-            val rank = when {
-                lbl == q || pkg == q -> 0
-                lbl.startsWith(q) -> 1
-                lbl.contains(q) -> 2
-                lblCompact.contains(qCompact) -> 3
-                pkg.contains(q) || pkg.contains(qCompact) -> 4
-                else -> -1
-            }
-            if (rank >= 0) rank to info else null
-        }.sortedWith(compareBy<Pair<Int, SurfaceDriver.AppInfo>> { it.first }.thenBy { it.second.label.length }.thenBy { it.second.label.lowercase() })
-            .map { it.second }
-    }
+    override fun listApps(query: String?): List<SurfaceDriver.AppInfo> =
+        AppCatalogHelper.filterAndRank(
+            apps = getCachedInstalledApps(),
+            query = query,
+            isBlocked = { app.policy.isBlocked(it) },
+        )
 
     override fun waitFor(ms: Long?, text: String?, packageName: String?): String {
         if (text.isNullOrBlank() && packageName.isNullOrBlank()) {
@@ -333,12 +411,12 @@ class AndroidSurfaceDriver(
     override fun waitForUiSettle(actionKind: String, beforeDigest: String?): String {
         val svc = AatoAccessibilityService.instance ?: return waitFor(ms = 320L)
         val budget = StructuralUiSettle.budgetForAction(actionKind)
-        val res = StructuralUiSettle.waitUntilSettled(
+        val res = StructuralUiSettle.waitUntilSettledObserved(
             budget = budget,
             beforeDigest = beforeDigest,
             isCancelled = { cancelled },
             lastEventChangeMs = { svc.lastUiChangeEpochMs },
-            observeDigest = { svc.peekStructuralDigest() },
+            observe = { svc.peekStructuralObservation() },
         )
         Log.i(
             "AatoUiSettle",

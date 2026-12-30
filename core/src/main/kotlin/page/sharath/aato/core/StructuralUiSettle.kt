@@ -32,6 +32,45 @@ object StructuralUiSettle {
         val changedFromBefore: Boolean,
     )
 
+    data class DigestObservation(
+        val digest: String,
+        val packageName: String = "",
+        val interactiveCount: Int = 0,
+        val meaningfulCount: Int = 0,
+        val hasLoadingIndicator: Boolean = false,
+        val hasSplashOverlay: Boolean = false,
+    ) {
+        /** True when the screen shows only a splash overlay or a full-screen spinner with zero interactive elements. */
+        val isLoadingOnly: Boolean
+            get() = hasSplashOverlay || (hasLoadingIndicator && interactiveCount == 0)
+
+        /** True when the target window has mounted no interactive or readable content yet (blank/logo splash). */
+        val isSplashOrBlank: Boolean
+            get() = hasSplashOverlay || (meaningfulCount == 0 && interactiveCount == 0)
+
+        /** True once the screen presents usable content past splash/spinner states. */
+        val isReadyForInteraction: Boolean
+            get() = !hasSplashOverlay && (interactiveCount > 0 || (meaningfulCount >= 2 && !hasLoadingIndicator))
+    }
+
+    data class LaunchBudget(
+        val targetAppearTimeoutMs: Long = 3_500L,
+        val totalTimeoutMs: Long = 6_000L,
+        val pollIntervalMs: Long = 75L,
+        val postReadyQuietMs: Long = 180L,
+        val postReadyMaxMs: Long = 900L,
+    )
+
+    data class LaunchResult(
+        val targetReached: Boolean,
+        val ready: Boolean,
+        val settled: Boolean,
+        val elapsedMs: Long,
+        val samples: Int,
+        val finalPackage: String,
+        val stage: String,
+    )
+
     data class DigestNode(
         val windowType: String,
         val windowLayer: Int,
@@ -63,7 +102,7 @@ object StructuralUiSettle {
         "tap", "click", "longpress", "tap_text", "key" -> SettleBudget(
             minWaitMs = 90L,
             quietWindowMs = 170L,
-            maxWaitMs = 1_350L,
+            maxWaitMs = 1_800L,
             pollIntervalMs = 70L,
             staleUnchangedWaitMs = 380L,
         )
@@ -141,9 +180,17 @@ object StructuralUiSettle {
         for (n in sorted) {
             val shortCls = n.className.substringAfterLast('.')
             val shortId = n.viewId.substringAfterLast('/')
-            val t = normalizeVolatileText(n.text)
-            val d = normalizeVolatileText(n.contentDesc)
-            val s = normalizeVolatileText(n.stateDesc)
+            val isClockWidget = shortCls == "Chronometer" || shortCls == "TextClock"
+            val isMeterWidget = shortCls.endsWith("ProgressBar") || shortCls.endsWith("SeekBar")
+            val t = if (isClockWidget) "" else normalizeVolatileText(n.text)
+            val d = if (isClockWidget) "" else normalizeVolatileText(n.contentDesc)
+            // Ignore live determinate ProgressBar/SeekBar stateDescription churn (e.g. "42%" ticking every 100ms)
+            // and Chronometer/TextClock tick text while keeping regular TextView progress text intact.
+            val s = if (isMeterWidget || isClockWidget) {
+                ""
+            } else {
+                normalizeVolatileText(n.stateDesc)
+            }
             val flags = (if (n.clickable) 1 else 0) or
                 (if (n.editable) 2 else 0) or
                 (if (n.scrollable) 4 else 0) or
@@ -176,6 +223,31 @@ object StructuralUiSettle {
         sleepMs: (Long) -> Unit = { Thread.sleep(it) },
         lastEventChangeMs: () -> Long = { 0L },
         observeDigest: () -> String,
+    ): SettleResult = waitUntilSettledObserved(
+        budget = budget,
+        beforeDigest = beforeDigest,
+        isCancelled = isCancelled,
+        nowMs = nowMs,
+        sleepMs = sleepMs,
+        lastEventChangeMs = lastEventChangeMs,
+        observe = { DigestObservation(digest = observeDigest()) },
+    )
+
+    /**
+     * Loading- and splash-aware variant of [waitUntilSettled].
+     *
+     * When the screen currently shows only a loading spinner or splash overlay (`isLoadingOnly`),
+     * it refuses to settle prematurely after `quietWindowMs` and keeps waiting up to
+     * [SettleBudget.maxWaitMs] until real interactive content mounts.
+     */
+    fun waitUntilSettledObserved(
+        budget: SettleBudget,
+        beforeDigest: String? = null,
+        isCancelled: () -> Boolean = { false },
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        sleepMs: (Long) -> Unit = { Thread.sleep(it) },
+        lastEventChangeMs: () -> Long = { 0L },
+        observe: () -> DigestObservation,
     ): SettleResult {
         val startMs = nowMs()
         val poll = budget.pollIntervalMs.coerceIn(25L, 250L)
@@ -197,13 +269,14 @@ object StructuralUiSettle {
             )
         }
 
-        var prevDigest = observeDigest()
+        var prevObs = observe()
         var samples = 1
-        var consecutiveMatches = 1
+        var consecutiveMatches = if (prevObs.isLoadingOnly) 0 else 1
         val firstSampleMs = nowMs()
         val eventMs = lastEventChangeMs()
-        val unchangedInitially = !beforeDigest.isNullOrEmpty() && prevDigest == beforeDigest
+        val unchangedInitially = !beforeDigest.isNullOrEmpty() && prevObs.digest == beforeDigest
         var lastChangeMs = when {
+            prevObs.isLoadingOnly -> firstSampleMs
             eventMs in startMs..firstSampleMs -> eventMs
             unchangedInitially -> startMs
             else -> firstSampleMs
@@ -214,18 +287,25 @@ object StructuralUiSettle {
             if (rem > 0L) sleepMs(rem)
             if (isCancelled()) break
 
-            val current = observeDigest()
+            val current = observe()
             samples++
             val now = nowMs()
-            if (current != prevDigest) {
-                prevDigest = current
+            if (current.isLoadingOnly) {
+                prevObs = current
+                consecutiveMatches = 0
+                lastChangeMs = now
+                continue
+            }
+            if (current.digest != prevObs.digest || prevObs.isLoadingOnly) {
+                prevObs = current
                 consecutiveMatches = 1
                 lastChangeMs = now
             } else {
+                prevObs = current
                 consecutiveMatches++
                 val effectiveChangeMs = maxOf(lastChangeMs, lastEventChangeMs())
                 val quietElapsed = now - effectiveChangeMs
-                val unchangedFromBefore = !beforeDigest.isNullOrEmpty() && prevDigest == beforeDigest
+                val unchangedFromBefore = !beforeDigest.isNullOrEmpty() && prevObs.digest == beforeDigest
                 val requiredQuiet = if (unchangedFromBefore) {
                     maxOf(budget.quietWindowMs, budget.staleUnchangedWaitMs)
                 } else {
@@ -236,8 +316,8 @@ object StructuralUiSettle {
                         settled = true,
                         elapsedMs = (now - startMs).coerceAtLeast(0L),
                         samples = samples,
-                        finalDigest = prevDigest,
-                        changedFromBefore = !beforeDigest.isNullOrEmpty() && prevDigest != beforeDigest,
+                        finalDigest = prevObs.digest,
+                        changedFromBefore = !beforeDigest.isNullOrEmpty() && prevObs.digest != beforeDigest,
                     )
                 }
             }
@@ -247,8 +327,135 @@ object StructuralUiSettle {
             settled = false,
             elapsedMs = (nowMs() - startMs).coerceAtLeast(0L),
             samples = samples,
-            finalDigest = prevDigest,
-            changedFromBefore = !beforeDigest.isNullOrEmpty() && prevDigest != beforeDigest,
+            finalDigest = prevObs.digest,
+            changedFromBefore = !beforeDigest.isNullOrEmpty() && prevObs.digest != beforeDigest,
+        )
+    }
+
+    /**
+     * 3-stage Tier 1 cold app launch readiness state machine:
+     *  - Stage 1: Wait until [targetPackage] owns the foreground application window.
+     *  - Stage 2: Wait past blank/logo splash screens and full-screen loading spinners until
+     *    interactive or multi-node readable content mounts.
+     *  - Stage 3: Wait for a short structural quiet window so trampoline redirects or initial
+     *    async layouts finish cleanly.
+     */
+    fun waitForAppLaunch(
+        targetPackage: String,
+        budget: LaunchBudget = LaunchBudget(),
+        isCancelled: () -> Boolean = { false },
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        sleepMs: (Long) -> Unit = { Thread.sleep(it) },
+        lastEventChangeMs: () -> Long = { 0L },
+        observe: () -> DigestObservation,
+    ): LaunchResult {
+        val startMs = nowMs()
+        val poll = budget.pollIntervalMs.coerceIn(25L, 200L)
+        val totalDeadline = startMs + budget.totalTimeoutMs.coerceAtLeast(500L)
+        val appearDeadline = startMs + budget.targetAppearTimeoutMs.coerceIn(300L, budget.totalTimeoutMs)
+
+        var samples = 0
+        var targetReached = false
+        var readyReachedAt = -1L
+        var prevDigest = ""
+        var consecutiveMatches = 0
+        var lastChangeMs = startMs
+        var lastPkg = ""
+
+        while (!isCancelled() && nowMs() < totalDeadline) {
+            val obs = observe()
+            samples++
+            val now = nowMs()
+            lastPkg = obs.packageName
+
+            val onTarget = obs.packageName.equals(targetPackage, ignoreCase = true)
+            if (!onTarget) {
+                readyReachedAt = -1L
+                consecutiveMatches = 0
+                prevDigest = ""
+                if (!targetReached && now >= appearDeadline) {
+                    return LaunchResult(
+                        targetReached = false,
+                        ready = false,
+                        settled = false,
+                        elapsedMs = (now - startMs).coerceAtLeast(0L),
+                        samples = samples,
+                        finalPackage = lastPkg,
+                        stage = "target_timeout",
+                    )
+                }
+            } else {
+                targetReached = true
+                if (!obs.isReadyForInteraction) {
+                    // Still on splash screen, blank frame, or loading-only spinner
+                    readyReachedAt = -1L
+                    consecutiveMatches = 0
+                    prevDigest = obs.digest
+                    lastChangeMs = now
+                } else {
+                    if (readyReachedAt < 0L) {
+                        readyReachedAt = now
+                        prevDigest = obs.digest
+                        consecutiveMatches = 1
+                        val evMs = lastEventChangeMs()
+                        lastChangeMs = if (evMs in startMs..now) evMs else now
+                    } else {
+                        if (obs.digest != prevDigest) {
+                            prevDigest = obs.digest
+                            consecutiveMatches = 1
+                            lastChangeMs = now
+                        } else {
+                            consecutiveMatches++
+                            val effectiveChangeMs = maxOf(lastChangeMs, lastEventChangeMs())
+                            val quietElapsed = now - effectiveChangeMs
+                            if (consecutiveMatches >= 2 && quietElapsed >= budget.postReadyQuietMs) {
+                                return LaunchResult(
+                                    targetReached = true,
+                                    ready = true,
+                                    settled = true,
+                                    elapsedMs = (now - startMs).coerceAtLeast(0L),
+                                    samples = samples,
+                                    finalPackage = lastPkg,
+                                    stage = "ready_settled",
+                                )
+                            }
+                        }
+                        if (now - readyReachedAt >= budget.postReadyMaxMs) {
+                            return LaunchResult(
+                                targetReached = true,
+                                ready = true,
+                                settled = false,
+                                elapsedMs = (now - startMs).coerceAtLeast(0L),
+                                samples = samples,
+                                finalPackage = lastPkg,
+                                stage = "ready_timeout",
+                            )
+                        }
+                    }
+                }
+            }
+
+            val rem = (totalDeadline - nowMs()).coerceAtMost(poll)
+            if (rem > 0L) sleepMs(rem)
+        }
+
+        val elapsed = (nowMs() - startMs).coerceAtLeast(0L)
+        if (isCancelled()) {
+            return LaunchResult(targetReached, readyReachedAt >= 0L, false, elapsed, samples, lastPkg, "cancelled")
+        }
+        val stage = when {
+            !targetReached -> "target_timeout"
+            readyReachedAt < 0L -> "loading_timeout"
+            else -> "ready_timeout"
+        }
+        return LaunchResult(
+            targetReached = targetReached,
+            ready = readyReachedAt >= 0L,
+            settled = false,
+            elapsedMs = elapsed,
+            samples = samples,
+            finalPackage = lastPkg,
+            stage = stage,
         )
     }
 }
