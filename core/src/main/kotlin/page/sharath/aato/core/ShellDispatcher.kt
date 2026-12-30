@@ -172,8 +172,22 @@ object PhoneCli {
                         )
                     } else {
                         val loc = shot.savedPath?.let { ", saved to $it" } ?: ""
+                        val legend = shot.snapshotText?.takeIf { it.isNotBlank() }
+                            ?: runCatching {
+                                driver.snapshot(includeAll = false)
+                                    .takeIf { !it.blockedByPolicy && it.elements.isNotEmpty() }
+                                    ?.toCompactLegend()
+                            }.getOrNull()
+                        val body = buildString {
+                            append("Screenshot captured (${shot.width}x${shot.height}$loc). Image attached below.\n")
+                            if (!legend.isNullOrBlank()) {
+                                append('\n')
+                                append(legend)
+                                append('\n')
+                            }
+                        }
                         SandboxExecutor.ExecResult(
-                            stdout = "Screenshot captured (${shot.width}x${shot.height}$loc). Image attached below.\n",
+                            stdout = body,
                             screenshot = shot,
                         )
                     }

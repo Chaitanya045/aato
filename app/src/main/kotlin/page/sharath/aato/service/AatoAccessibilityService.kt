@@ -1655,6 +1655,7 @@ class AatoAccessibilityService : AccessibilityService() {
                 width = w,
                 height = h,
                 savedPath = "/memory/scratch/${shotFile.name}",
+                snapshotText = snapForSom?.takeIf { !it.blockedByPolicy }?.toCompactLegend(),
             )
         } catch (t: Throwable) {
             return SurfaceDriver.ScreenshotData(

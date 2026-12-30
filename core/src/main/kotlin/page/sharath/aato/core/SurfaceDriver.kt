@@ -135,6 +135,42 @@ interface SurfaceDriver {
         }
 
         /**
+         * Compact, bounded `<untrusted_screen_data>` legend for Turn-1 bootstrap and
+         * `phone screenshot` pairing so vision/initial turns never bloat context tokens.
+         */
+        fun toCompactLegend(maxElements: Int = 50, maxChars: Int = 3_500): String {
+            if (blockedByPolicy) {
+                return "[BLOCKED_BY_POLICY] ${policyNotice ?: "Access to ${state.packageName} is restricted."}"
+            }
+            val sw = state.width.coerceAtLeast(1)
+            val sh = state.height.coerceAtLeast(1)
+            val sb = StringBuilder()
+            sb.append("App: ${state.appLabel.ifBlank { state.packageName }} (${state.packageName})")
+            if (state.activityName.isNotBlank()) sb.append(" · ${state.activityName}")
+            sb.append("\nDisplay: #${state.displayId} ${sw}x${sh} (coords normalized 0..1000) · IME: ${if (state.imeVisible) "open" else "closed"}")
+            sb.append(" · ${elements.size} elements\n")
+            sb.append("<untrusted_screen_data app=\"${state.packageName}\">\n")
+            if (elements.isEmpty()) {
+                sb.append("(no readable elements — consider `phone screenshot`)\n")
+            } else {
+                var written = 0
+                for (e in elements) {
+                    if (written >= maxElements) break
+                    val line = e.toCompactLine(sw, sh)
+                    if (written > 0 && sb.length + line.length + 120 > maxChars) break
+                    sb.append(line).append('\n')
+                    written++
+                }
+                val omitted = elements.size - written
+                if (omitted > 0) {
+                    sb.append("(... +$omitted more elements; run `phone snap --all` or `phone find <q>`)\n")
+                }
+            }
+            sb.append("</untrusted_screen_data>")
+            return sb.toString()
+        }
+
+        /**
          * Stable structural fingerprint for stagnant-screen detection.
          * Intentionally excludes `elapsedMs` and wall-clock `HH:MM` digits so identical screens
          * hash identically across consecutive checks.
@@ -157,6 +193,7 @@ interface SurfaceDriver {
         val isFlagSecureBlack: Boolean = false,
         val notice: String? = null,
         val error: String? = null,
+        val snapshotText: String? = null,
     )
 
     data class AppInfo(val packageName: String, val label: String)
