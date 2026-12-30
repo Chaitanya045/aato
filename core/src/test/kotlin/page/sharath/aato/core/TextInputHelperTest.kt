@@ -172,4 +172,107 @@ class TextInputHelperTest {
         assertEquals(0, TextInputHelper.effectiveTextLength("Search settings", "Search settings", false))
         assertEquals(4, TextInputHelper.effectiveTextLength("dark", "Search settings", false))
     }
+
+    @Test
+    fun resolveSubmitPlanHandlesStrictImeActionsMultilineAndCustomActionId() {
+        val search = TextInputHelper.resolveSubmitPlan(
+            actionId = 0,
+            imeOptions = TextInputHelper.IME_ACTION_SEARCH,
+            inputType = 1,
+        )
+        assertEquals(TextInputHelper.SubmitStrategy.EDITOR_ACTION, search.strategy)
+        assertEquals(TextInputHelper.IME_ACTION_SEARCH, search.actionId)
+        assertEquals("SEARCH", search.label)
+
+        val multiLine = TextInputHelper.resolveSubmitPlan(
+            actionId = 0,
+            imeOptions = TextInputHelper.IME_ACTION_SEND,
+            inputType = TextInputHelper.TYPE_TEXT_FLAG_MULTI_LINE,
+        )
+        assertEquals(TextInputHelper.SubmitStrategy.KEY_ENTER, multiLine.strategy)
+
+        val noEnter = TextInputHelper.resolveSubmitPlan(
+            actionId = 0,
+            imeOptions = TextInputHelper.IME_ACTION_DONE or TextInputHelper.IME_FLAG_NO_ENTER_ACTION,
+            inputType = 1,
+        )
+        assertEquals(TextInputHelper.SubmitStrategy.KEY_ENTER, noEnter.strategy)
+
+        val customId = TextInputHelper.resolveSubmitPlan(
+            actionId = 42,
+            imeOptions = TextInputHelper.IME_ACTION_NONE,
+            inputType = TextInputHelper.TYPE_TEXT_FLAG_MULTI_LINE,
+        )
+        assertEquals(TextInputHelper.SubmitStrategy.EDITOR_ACTION, customId.strategy)
+        assertEquals(42, customId.actionId)
+    }
+
+    @Test
+    fun explicitTargetRefDoesNotMatchHandlesOrEmails() {
+        assertTrue(TextInputHelper.isExplicitTargetRef("@e1"))
+        assertTrue(TextInputHelper.isExplicitTargetRef("@e42"))
+        assertTrue(TextInputHelper.isExplicitTargetRef("@focused"))
+        assertTrue(TextInputHelper.isExplicitTargetRef("@FOCUSED"))
+        assertFalse(TextInputHelper.isExplicitTargetRef("@alice"))
+        assertFalse(TextInputHelper.isExplicitTargetRef("@everyone"))
+        assertFalse(TextInputHelper.isExplicitTargetRef("@e"))
+    }
+
+    @Test
+    fun shouldHideSoftKeyboardYieldsForOwnAppOverlayHoldProtectedAppAndLockscreen() {
+        assertTrue(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = true,
+                inOwnApp = false,
+                overlayInputHoldActive = false,
+                inProtectedApp = false,
+                deviceLocked = false,
+            ),
+        )
+        assertFalse(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = false,
+                inOwnApp = false,
+                overlayInputHoldActive = false,
+                inProtectedApp = false,
+                deviceLocked = false,
+            ),
+        )
+        assertFalse(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = true,
+                inOwnApp = true,
+                overlayInputHoldActive = false,
+                inProtectedApp = false,
+                deviceLocked = false,
+            ),
+        )
+        assertFalse(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = true,
+                inOwnApp = false,
+                overlayInputHoldActive = true,
+                inProtectedApp = false,
+                deviceLocked = false,
+            ),
+        )
+        assertFalse(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = true,
+                inOwnApp = false,
+                overlayInputHoldActive = false,
+                inProtectedApp = true,
+                deviceLocked = false,
+            ),
+        )
+        assertFalse(
+            TextInputHelper.shouldHideSoftKeyboard(
+                automationActive = true,
+                inOwnApp = false,
+                overlayInputHoldActive = false,
+                inProtectedApp = false,
+                deviceLocked = true,
+            ),
+        )
+    }
 }

@@ -92,7 +92,7 @@ class AndroidSurfaceDriver(
     override fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): String =
         requireA11y().swipeCoords(x1, y1, x2, y2, durationMs, app.policy) { cancelled }
 
-    override fun pressKey(key: String): String = requireA11y().pressKey(key)
+    override fun pressKey(key: String): String = requireA11y().pressKey(key) { cancelled }
 
     override fun tapText(query: String, exact: Boolean, scroll: Boolean): String {
         val approved = approvedForNextAction

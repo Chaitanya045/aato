@@ -223,6 +223,22 @@ class ShellDispatcherAndRoutineTest {
         assertEquals(0, snapType.exitCode)
         assertTrue(snapType.stdout.contains("<untrusted_screen_data"))
 
+        val clearOnly = PhoneCli.dispatchPhone(driver, listOf("type", "@e4", "--clear"))
+        assertEquals(0, clearOnly.exitCode)
+        assertTrue(driver.calls.contains("type:@e4::true:false"))
+
+        val handleText = PhoneCli.dispatchPhone(driver, listOf("type", "@alice", "hi"))
+        assertEquals(0, handleText.exitCode)
+        assertTrue(driver.calls.contains("type:@focused:@alice hi:false:false"))
+
+        val quotedFlagText = PhoneCli.dispatchPhone(driver, listOf("type", "@e3", "@alice --dir test", "--clear", "--submit"))
+        assertEquals(0, quotedFlagText.exitCode)
+        assertTrue(driver.calls.contains("type:@e3:@alice --dir test:true:true"))
+
+        val doubleDashLiteral = PhoneCli.dispatchPhone(driver, listOf("type", "@e3", "--clear", "--", "--submit"))
+        assertEquals(0, doubleDashLiteral.exitCode)
+        assertTrue(driver.calls.contains("type:@e3:--submit:true:false"))
+
         val snapOpen = PhoneCli.dispatchPhone(driver, listOf("open", "Settings", "--snap"))
         assertEquals(0, snapOpen.exitCode)
         assertTrue(snapOpen.stdout.contains("<untrusted_screen_data"))

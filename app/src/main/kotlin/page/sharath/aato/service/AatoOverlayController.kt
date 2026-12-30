@@ -380,16 +380,27 @@ class AatoOverlayController(
     // Public API (100% compatible with existing callers + v1.0.0 additions)
     // -------------------------------------------------------------------------
 
+    val isUserInputHoldActive: Boolean
+        get() = inputHoldGate.isHoldActive
+
+    val isInProtectedApp: Boolean
+        get() = inProtectedApp || protectedAppPackage.isNotBlank()
+
+    val isInOwnApp: Boolean
+        get() = inOwnApp == true
+
     /** Driven directly by MainActivity.onResume/onPause so overlays never cover Aato's own UI. */
     fun setInOwnApp(nowOwn: Boolean) {
         if (nowOwn) orbDismissedTemporarily = false
         if (inOwnApp == nowOwn) {
+            (service as? AatoAccessibilityService)?.syncSoftKeyboardShowMode()
             if (!nowOwn && !isActiveSession && orbView == null && drawerRoot == null) {
                 ui.post { ensureIdleOrbIfAllowed() }
             }
             return
         }
         inOwnApp = nowOwn
+        (service as? AatoAccessibilityService)?.syncSoftKeyboardShowMode()
         Log.d("AatoOverlay", "setInOwnApp=$nowOwn")
         ui.post {
             if (nowOwn) {
@@ -434,6 +445,7 @@ class AatoOverlayController(
     fun setOnLockscreen(locked: Boolean) {
         if (onLockscreen == locked) return
         onLockscreen = locked
+        (service as? AatoAccessibilityService)?.syncSoftKeyboardShowMode()
         Log.d("AatoOverlay", "setOnLockscreen=$locked")
         ui.post {
             if (locked) {
@@ -499,6 +511,7 @@ class AatoOverlayController(
         protectedAppPackage = appPackage
         protectedAppLabel = appLabel
         if (!changed) return
+        (service as? AatoAccessibilityService)?.syncSoftKeyboardShowMode()
         Log.d(
             "AatoOverlay",
             "setProtectedAppState protected=$protectedNow livePrompt=$showLivePrompt pkg=$appPackage label=$appLabel",
@@ -865,6 +878,29 @@ class AatoOverlayController(
             ((skydiveInlineTypeOpen && dockView?.isAttachedToWindow == true) ||
                 drawerRoot?.isAttachedToWindow == true)
         inputHoldGate.setHoldActive(active)
+        (service as? AatoAccessibilityService)?.syncSoftKeyboardShowMode()
+    }
+
+    fun awaitOverlayInputHold(
+        isCancelled: () -> Boolean = { false },
+    ): OverlayInputHoldGate.Outcome {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return if (isCancelled() || overlayDestroyed) {
+                OverlayInputHoldGate.Outcome.CANCELLED
+            } else {
+                OverlayInputHoldGate.Outcome.PROCEED
+            }
+        }
+        return inputHoldGate.awaitRelease(
+            isCancelled = { isCancelled() || overlayDestroyed },
+            onWaitingChanged = { waiting ->
+                waitingForOverlayInput = waiting
+                ui.post {
+                    if (dockView != null) refreshSkydiveBarState()
+                    if (drawerRoot != null) updateDrawerLiveStatusStrip()
+                }
+            },
+        )
     }
 
     fun <T> withOverlaySuspended(
@@ -875,18 +911,7 @@ class AatoOverlayController(
         block: () -> T,
     ): T {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            when (
-                inputHoldGate.awaitRelease(
-                    isCancelled = { isCancelled() || overlayDestroyed },
-                    onWaitingChanged = { waiting ->
-                        waitingForOverlayInput = waiting
-                        ui.post {
-                            if (dockView != null) refreshSkydiveBarState()
-                            if (drawerRoot != null) updateDrawerLiveStatusStrip()
-                        }
-                    },
-                )
-            ) {
+            when (awaitOverlayInputHold(isCancelled)) {
                 OverlayInputHoldGate.Outcome.CANCELLED -> {
                     if (onCancelled != null) return onCancelled()
                 }
