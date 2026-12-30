@@ -69,6 +69,7 @@ import page.sharath.aato.AatoApp
 import page.sharath.aato.core.AgentSession
 import page.sharath.aato.core.AsrClient
 import page.sharath.aato.core.MarkdownParser
+import page.sharath.aato.core.OverlayInputHoldGate
 import page.sharath.aato.core.UtteranceFilter
 import page.sharath.aato.data.StreamStore
 import page.sharath.aato.ui.AatoHaptics
@@ -122,6 +123,13 @@ class AatoOverlayController(
     // Atomic suspend depth guard (race-free across worker & main threads)
     private val suspendDepth = AtomicInteger(0)
     private val isSuspended: Boolean get() = suspendDepth.get() > 0
+
+    // Cooperative overlay-input hold so agent gestures never tear down an open keyboard/drawer
+    private val inputHoldGate = OverlayInputHoldGate()
+    @Volatile
+    private var waitingForOverlayInput = false
+    @Volatile
+    private var overlayDestroyed = false
 
     // Surface 1: Architectural Floating Obsidian Orb + drag-to-dismiss zone
     private var orbView: ObsidianOrbView? = null
@@ -395,6 +403,7 @@ class AatoOverlayController(
                 collapseDrawer(immediate = true)
                 dismissCompletionBanner(immediate = true)
                 removeAskViewsImmediate()
+                syncOverlayInputHold()
             } else {
                 if (isSuspended || onLockscreen) return@post
                 val handoffArmed = liveVoiceHandoffUntilMs > SystemClock.elapsedRealtime()
@@ -721,9 +730,13 @@ class AatoOverlayController(
         activeAskPayload = payload
         askMinimized = false
         ui.post {
-            detachDock(immediate = false)
+            if (!skydiveInlineTypeOpen) {
+                detachDock(immediate = false)
+            } else {
+                refreshSkydiveBarState()
+            }
             dismissCompletionBanner(immediate = false)
-            if (inOwnApp != true && !isSuspended && !onLockscreen) {
+            if (inOwnApp != true && !isSuspended && !onLockscreen && drawerRoot == null && !skydiveInlineTypeOpen) {
                 detachOrb(immediate = false)
                 detachDismissZone(immediate = true)
                 attachAskOverlay(chatId, payload)
@@ -735,7 +748,7 @@ class AatoOverlayController(
     fun onRunNotify(chatId: String, title: String, body: String) {
         if (title.isBlank() && body.isBlank()) return
         ui.post {
-            if (inOwnApp != true && !inProtectedApp && !isSuspended && !onLockscreen) {
+            if (inOwnApp != true && !inProtectedApp && !isSuspended && !onLockscreen && drawerRoot == null) {
                 showAnswerCard(chatId, title, body)
             }
         }
@@ -762,16 +775,18 @@ class AatoOverlayController(
                     liveVoiceStatus = cleanHeadline
                         ?: if (liveVoiceActive) "Done · listening" else "Done · mic muted"
                     if (dockView == null) attachDock() else refreshSkydiveBarState()
-                    if (showCard && !inProtectedApp) {
+                    if (showCard && !inProtectedApp && drawerRoot == null) {
                         showAnswerCard(chatId, cleanTitle, cleanBody)
                     }
                 } else {
                     detachDock(immediate = false)
                     ensureIdleOrbIfAllowed()
-                    if (showCard) {
-                        showAnswerCard(chatId, cleanTitle, cleanBody)
-                    } else {
-                        showCompletionBanner(chatId, cleanTitle, cleanBody)
+                    if (drawerRoot == null) {
+                        if (showCard) {
+                            showAnswerCard(chatId, cleanTitle, cleanBody)
+                        } else {
+                            showCompletionBanner(chatId, cleanTitle, cleanBody)
+                        }
                     }
                     if (!isLiveInteractiveSession()) {
                         (service as? AatoAccessibilityService)?.onLiveSessionEnded()
@@ -790,6 +805,7 @@ class AatoOverlayController(
         lastPlanCompleted = 0
         lastPlanTotal = 0
         lastCliCommand = ""
+        inputHoldGate.wakeAll()
         ui.post {
             dismissAskOverlay(immediate = false)
             if (inOwnApp != true && !isSuspended && !onLockscreen) {
@@ -842,7 +858,45 @@ class AatoOverlayController(
         }
     }
 
-    fun <T> withOverlaySuspended(settleMs: Long = 40L, block: () -> T): T {
+    private fun syncOverlayInputHold() {
+        val active = !overlayDestroyed &&
+            inOwnApp != true &&
+            !onLockscreen &&
+            ((skydiveInlineTypeOpen && dockView?.isAttachedToWindow == true) ||
+                drawerRoot?.isAttachedToWindow == true)
+        inputHoldGate.setHoldActive(active)
+    }
+
+    fun <T> withOverlaySuspended(
+        settleMs: Long = 40L,
+        isCancelled: () -> Boolean = { false },
+        onSteered: (() -> T)? = null,
+        onCancelled: (() -> T)? = null,
+        block: () -> T,
+    ): T {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            when (
+                inputHoldGate.awaitRelease(
+                    isCancelled = { isCancelled() || overlayDestroyed },
+                    onWaitingChanged = { waiting ->
+                        waitingForOverlayInput = waiting
+                        ui.post {
+                            if (dockView != null) refreshSkydiveBarState()
+                            if (drawerRoot != null) updateDrawerLiveStatusStrip()
+                        }
+                    },
+                )
+            ) {
+                OverlayInputHoldGate.Outcome.CANCELLED -> {
+                    if (onCancelled != null) return onCancelled()
+                }
+                OverlayInputHoldGate.Outcome.SKIPPED_BY_STEER -> {
+                    if (onSteered != null) return onSteered()
+                }
+                OverlayInputHoldGate.Outcome.PROCEED -> Unit
+            }
+        }
+
         suspendDepth.incrementAndGet()
         val hadTelemetry = telemetryOverlay.isAttached
         telemetryOverlay.cancelImmediate()
@@ -881,6 +935,7 @@ class AatoOverlayController(
                         val lp = dockLp
                         if (v != null && lp != null && !v.isAttachedToWindow) {
                             runCatching { wm.addView(v, lp) }
+                            syncOverlayInputHold()
                             refreshSkydiveBarState()
                         } else if (v == null) {
                             attachDock()
@@ -912,6 +967,7 @@ class AatoOverlayController(
         orbView?.let { if (it.isAttachedToWindow) runCatching { wm.removeViewImmediate(it) } }
         removeAskViewsImmediate()
         if (drawerRoot != null) collapseDrawer(immediate = true)
+        syncOverlayInputHold()
     }
 
     fun hideAll() {
@@ -919,6 +975,8 @@ class AatoOverlayController(
         activeAskChatId = null
         activeAskPayload = null
         askMinimized = false
+        inputHoldGate.setHoldActive(false)
+        inputHoldGate.wakeAll()
         telemetryOverlay.cancelImmediate()
         runOnMain {
             stopLiveVoiceModeInternal(immediate = true)
@@ -928,10 +986,14 @@ class AatoOverlayController(
             collapseDrawer(immediate = true)
             dismissCompletionBanner(immediate = true)
             removeAskViewsImmediate()
+            syncOverlayInputHold()
         }
     }
 
     fun destroy() {
+        overlayDestroyed = true
+        inputHoldGate.setHoldActive(false)
+        inputHoldGate.wakeAll()
         hideAll()
         voiceHintRunnable?.let { ui.removeCallbacks(it) }
         voiceHintRunnable = null
@@ -1721,6 +1783,11 @@ class AatoOverlayController(
         }
 
         val (subText, subColor, mono) = when {
+            waitingForOverlayInput && skydiveInlineTypeOpen -> Triple(
+                "Paused while typing · send or tap ⌨",
+                t.amber,
+                false,
+            )
             liveVoiceActive && isActiveSession -> {
                 val liveSub = liveVoiceStatus.takeIf {
                     it.isNotBlank() && !it.equals(primaryText, ignoreCase = true)
@@ -1790,6 +1857,43 @@ class AatoOverlayController(
         actBtn?.contentDescription = if (isActiveSession) "Stop Aato" else "Close Skydive bar"
     }
 
+    private fun requestKeyboardForOverlayInput(editText: EditText) {
+        fun isStillOpen(): Boolean = when {
+            editText === dockInlineInput -> skydiveInlineTypeOpen && editText.isAttachedToWindow && editText.visibility == View.VISIBLE
+            editText === drawerInput -> drawerRoot != null && editText.isAttachedToWindow && editText.visibility == View.VISIBLE
+            else -> editText.isAttachedToWindow && editText.visibility == View.VISIBLE
+        }
+        fun showNow() {
+            if (!isStillOpen()) return
+            if (!editText.hasFocus()) editText.requestFocus()
+            val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+        }
+        editText.post {
+            if (!isStillOpen()) return@post
+            editText.requestFocus()
+            if (editText.hasWindowFocus()) {
+                showNow()
+                return@post
+            }
+            val vto = editText.viewTreeObserver
+            if (vto.isAlive) {
+                var listener: android.view.ViewTreeObserver.OnWindowFocusChangeListener? = null
+                listener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+                    if (hasFocus) {
+                        val l = listener
+                        if (l != null && editText.viewTreeObserver.isAlive) {
+                            editText.viewTreeObserver.removeOnWindowFocusChangeListener(l)
+                        }
+                        editText.post { showNow() }
+                    }
+                }
+                vto.addOnWindowFocusChangeListener(listener)
+            }
+            editText.postDelayed({ showNow() }, 90L)
+        }
+    }
+
     private fun setSkydiveInlineInputOpen(open: Boolean) {
         val host = dockView ?: return
         val lp = dockLp ?: return
@@ -1809,12 +1913,9 @@ class AatoOverlayController(
                 lp.y = topRestOffsetPx()
             }
             if (host.isAttachedToWindow) runCatching { wm.updateViewLayout(host, lp) }
+            syncOverlayInputHold()
             refreshSkydiveBarState()
-            inp.post {
-                inp.requestFocus()
-                val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                imm.showSoftInput(inp, InputMethodManager.SHOW_IMPLICIT)
-            }
+            requestKeyboardForOverlayInput(inp)
         } else {
             runCatching {
                 val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -1825,6 +1926,7 @@ class AatoOverlayController(
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
             if (host.isAttachedToWindow) runCatching { wm.updateViewLayout(host, lp) }
+            syncOverlayInputHold()
             refreshSkydiveBarState()
         }
     }
@@ -1839,7 +1941,6 @@ class AatoOverlayController(
         val txt = inp.text?.toString()?.trim().orEmpty()
         if (txt.isEmpty()) return
         inp.setText("")
-        setSkydiveInlineInputOpen(false)
 
         val targetChat = activeAskChatId
             ?: activeRunChatId.takeIf { it.isNotBlank() }
@@ -1862,8 +1963,12 @@ class AatoOverlayController(
                 chatId = targetChat,
                 resumingFromBackground = true,
             )
+            if (wasRunning) {
+                inputHoldGate.notifySteered()
+            }
             liveVoiceStatus = if (wasRunning) "Steered: ${txt.take(36)}" else "Sent: ${txt.take(36)}"
         }
+        setSkydiveInlineInputOpen(false)
         refreshSkydiveBarState()
     }
 
@@ -2189,6 +2294,7 @@ class AatoOverlayController(
             dockInlineInput = inlineInput
             dockBankingRow = bankingRow
             dockBankingLabel = bankingLabel
+            syncOverlayInputHold()
             refreshSkydiveBarState()
             if (isAnimationsEnabled()) {
                 host.alpha = 0f
@@ -2205,11 +2311,7 @@ class AatoOverlayController(
                     .start()
             }
             if (skydiveInlineTypeOpen) {
-                inlineInput.post {
-                    inlineInput.requestFocus()
-                    val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.showSoftInput(inlineInput, InputMethodManager.SHOW_IMPLICIT)
-                }
+                requestKeyboardForOverlayInput(inlineInput)
             }
         }
     }
@@ -2241,6 +2343,7 @@ class AatoOverlayController(
         dockInlineInput = null
         dockBankingRow = null
         dockBankingLabel = null
+        syncOverlayInputHold()
 
         if (immediate || !isAnimationsEnabled() || !dock.isAttachedToWindow) {
             if (dock.isAttachedToWindow) runCatching { wm.removeViewImmediate(dock) }
@@ -2828,7 +2931,12 @@ class AatoOverlayController(
     fun dismissSkydiveBar(immediate: Boolean = false) {
         runOnMain {
             skydiveBarPinned = false
-            skydiveInlineTypeOpen = false
+            if (skydiveInlineTypeOpen) {
+                setSkydiveInlineInputOpen(false)
+            } else {
+                skydiveInlineTypeOpen = false
+                syncOverlayInputHold()
+            }
             stopLiveVoiceModeInternal(immediate = immediate)
             if (!isActiveSession) {
                 detachDock(immediate = immediate)
@@ -3420,6 +3528,8 @@ class AatoOverlayController(
             val msgScroll = ScrollView(service).apply {
                 isVerticalScrollBarEnabled = false
                 isFillViewport = true
+                isFocusable = false
+                isFocusableInTouchMode = false
             }
             val scrollContent = LinearLayout(service).apply {
                 orientation = LinearLayout.VERTICAL
@@ -3472,15 +3582,10 @@ class AatoOverlayController(
                     chatId = targetChat,
                     resumingFromBackground = true,
                 )
-                if (!isRunningThis) {
-                    collapseDrawer(immediate = false)
-                } else {
-                    drawerStatusLabel?.apply {
-                        visibility = View.VISIBLE
-                        setTextColor(t.emerald)
-                        text = "Steered · will apply on next step"
-                    }
+                if (isRunningThis) {
+                    inputHoldGate.notifySteered()
                 }
+                collapseDrawer(immediate = false)
             }
 
             input.setOnEditorActionListener { _, actionId, _ ->
@@ -3606,6 +3711,7 @@ class AatoOverlayController(
                 drawerSendWrap = sendWrap
                 drawerSendGlyph = sendGlyph
                 drawerStatusLabel = statusTxt
+                syncOverlayInputHold()
                 refreshDrawerContent()
 
                 if (isAnimationsEnabled()) {
@@ -3656,10 +3762,15 @@ class AatoOverlayController(
         val runningThis = live.running && live.runningChatId == drawerSelectedChatId
         if (runningThis) {
             label.visibility = View.VISIBLE
-            label.setTextColor(t.emerald)
-            val primary = lastPlanSummary.ifBlank { live.status.ifBlank { "Working…" } }
-            val counter = formatStepCounter()
-            label.text = if (counter.isNotBlank()) "$primary · $counter" else primary
+            if (waitingForOverlayInput) {
+                label.setTextColor(t.amber)
+                label.text = "Paused while open · send to steer or swipe down"
+            } else {
+                label.setTextColor(t.emerald)
+                val primary = lastPlanSummary.ifBlank { live.status.ifBlank { "Working…" } }
+                val counter = formatStepCounter()
+                label.text = if (counter.isNotBlank()) "$primary · $counter" else primary
+            }
         } else if (voiceHintRunnable == null) {
             label.visibility = View.GONE
         }
@@ -3667,10 +3778,17 @@ class AatoOverlayController(
 
     private fun focusDrawerInput() {
         val inp = drawerInput ?: return
-        inp.post {
-            inp.requestFocus()
-            val imm = service.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showSoftInput(inp, InputMethodManager.SHOW_IMPLICIT)
+        requestKeyboardForOverlayInput(inp)
+    }
+
+    private fun scrollDrawerToBottom() {
+        val scroll = drawerScroll ?: return
+        scroll.post {
+            val s = drawerScroll ?: return@post
+            if (!s.isAttachedToWindow) return@post
+            val content = s.getChildAt(0) ?: return@post
+            val targetY = (content.bottom - s.height + s.paddingBottom).coerceAtLeast(0)
+            s.scrollTo(0, targetY)
         }
     }
 
@@ -3762,7 +3880,12 @@ class AatoOverlayController(
 
         // 2. Live status strip & composer state
         updateDrawerLiveStatusStrip()
-        drawerInput?.hint = if (runningThis) "Steer Aato mid-run…" else "Message Aato…"
+        val desiredHint = if (runningThis) "Steer Aato mid-run…" else "Message Aato…"
+        drawerInput?.let { inp ->
+            if (inp.hint?.toString() != desiredHint) {
+                inp.hint = desiredHint
+            }
+        }
         updateDrawerSendButton()
 
         // 3. Incremental message stream diff (NEVER wipes on live status ticks!)
@@ -3783,7 +3906,7 @@ class AatoOverlayController(
             renderDrawerMessages(list, recentEntries, runningThis)
             if (lastEntryId != lastScrolledMessageId) {
                 lastScrolledMessageId = lastEntryId
-                drawerScroll?.post { drawerScroll?.fullScroll(View.FOCUS_DOWN) }
+                scrollDrawerToBottom()
             }
         }
 
@@ -4252,12 +4375,14 @@ class AatoOverlayController(
         drawerPauseText = null
         drawerImeBottomPx = 0
         drawerImeAnimating = false
+        syncOverlayInputHold()
 
         val restoreOrbIfNeeded = {
             if (!isSuspended && inOwnApp != true && !onLockscreen) {
                 if (shouldShowSkydiveBar()) {
                     if (dockView == null) attachDock() else refreshSkydiveBarState()
                 } else {
+                    restoreAskSurfaceIfPending()
                     ensureIdleOrbIfAllowed()
                     if (!isLiveInteractiveSession()) {
                         (service as? AatoAccessibilityService)?.onLiveSessionEnded()

@@ -63,45 +63,45 @@ class AndroidSurfaceDriver(
         requireA11y().captureSnapshot(app.policy, includeAll)
 
     override fun screenshot(maxWidth: Int, quality: Int): SurfaceDriver.ScreenshotData =
-        requireA11y().captureScreenshot(app.policy, File(context.filesDir, "memory/scratch"), maxWidth, quality)
+        requireA11y().captureScreenshot(app.policy, File(context.filesDir, "memory/scratch"), maxWidth, quality) { cancelled }
 
     override fun tapRef(ref: String, longPress: Boolean): String {
         val approved = approvedForNextAction
         approvedForNextAction = false
-        return requireA11y().tapRef(ref, app.policy, longPress, approved)
+        return requireA11y().tapRef(ref, app.policy, longPress, approved) { cancelled }
     }
 
     override fun clickRef(ref: String): String {
         val approved = approvedForNextAction
         approvedForNextAction = false
-        return requireA11y().clickRef(ref, app.policy, approved)
+        return requireA11y().clickRef(ref, app.policy, approved) { cancelled }
     }
 
     override fun tapPoint(x: Int, y: Int, longPress: Boolean): String =
-        requireA11y().tapPoint(x, y, app.policy, longPress)
+        requireA11y().tapPoint(x, y, app.policy, longPress) { cancelled }
 
     override fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean): String =
-        requireA11y().typeInto(ref, text, clear, submit, app.policy)
+        requireA11y().typeInto(ref, text, clear, submit, app.policy) { cancelled }
 
     override fun swipe(direction: String, distanceRatio: Float, durationMs: Long): String =
-        requireA11y().swipeSmart(direction, durationMs, app.policy)
+        requireA11y().swipeSmart(direction, durationMs, app.policy, isCancelled = { cancelled })
 
     override fun swipeRef(ref: String, direction: String, durationMs: Long): String =
-        requireA11y().swipeSmart(direction, durationMs, app.policy, targetRef = ref)
+        requireA11y().swipeSmart(direction, durationMs, app.policy, targetRef = ref, isCancelled = { cancelled })
 
     override fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): String =
-        requireA11y().swipeCoords(x1, y1, x2, y2, durationMs, app.policy)
+        requireA11y().swipeCoords(x1, y1, x2, y2, durationMs, app.policy) { cancelled }
 
     override fun pressKey(key: String): String = requireA11y().pressKey(key)
 
     override fun tapText(query: String, exact: Boolean, scroll: Boolean): String {
         val approved = approvedForNextAction
         approvedForNextAction = false
-        return requireA11y().tapText(query, exact, scroll, app.policy, approved)
+        return requireA11y().tapText(query, exact, scroll, app.policy, approved) { cancelled }
     }
 
     override fun scrollToText(query: String, direction: String, maxSwipes: Int, ref: String?): String =
-        requireA11y().scrollToText(query, direction, maxSwipes, app.policy, targetRef = ref)
+        requireA11y().scrollToText(query, direction, maxSwipes, app.policy, targetRef = ref) { cancelled }
 
     override fun readClipboard(): String {
         val result = AtomicReference("")

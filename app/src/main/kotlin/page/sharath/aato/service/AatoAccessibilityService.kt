@@ -860,6 +860,7 @@ class AatoAccessibilityService : AccessibilityService() {
         scratchDir: File,
         maxWidth: Int = 540,
         quality: Int = 75,
+        isCancelled: () -> Boolean = { false },
     ): SurfaceDriver.ScreenshotData {
         if (AatoControlManager.isDeviceLocked(this)) {
             return SurfaceDriver.ScreenshotData(
@@ -913,12 +914,50 @@ class AatoAccessibilityService : AccessibilityService() {
         }
 
         val tCapStart = System.currentTimeMillis()
-        var rawAttempt = overlay.withOverlaySuspended(settleMs = 45L) {
+        val steeredScreenshotResult = {
+            RawCaptureAttempt(
+                bitmap = null,
+                errorResult = SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = false,
+                    error = "Paused and skipped screenshot: user sent a steering message — read the user's new instruction before acting.",
+                ),
+                errorCode = -1,
+            )
+        }
+        val cancelledScreenshotResult = {
+            RawCaptureAttempt(
+                bitmap = null,
+                errorResult = SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = false,
+                    error = "Screenshot cancelled",
+                ),
+                errorCode = -1,
+            )
+        }
+        var rawAttempt = overlay.withOverlaySuspended(
+            settleMs = 45L,
+            isCancelled = isCancelled,
+            onSteered = steeredScreenshotResult,
+            onCancelled = cancelledScreenshotResult,
+        ) {
             captureRawBitmapOnce()
         }
         if (rawAttempt.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
             runCatching { Thread.sleep(400L) }
-            rawAttempt = overlay.withOverlaySuspended(settleMs = 45L) {
+            rawAttempt = overlay.withOverlaySuspended(
+                settleMs = 45L,
+                isCancelled = isCancelled,
+                onSteered = steeredScreenshotResult,
+                onCancelled = cancelledScreenshotResult,
+            ) {
                 captureRawBitmapOnce()
             }
         }
@@ -1721,7 +1760,13 @@ class AatoAccessibilityService : AccessibilityService() {
         return px.coerceIn(2f, (sw - 2).toFloat()) to py.coerceIn(2f, (sh - 2).toFloat())
     }
 
-    fun tapRef(ref: String, policy: PolicyGuard, longPress: Boolean, approved: Boolean): String {
+    fun tapRef(
+        ref: String,
+        policy: PolicyGuard,
+        longPress: Boolean,
+        approved: Boolean,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val bounds = refBounds[ref] ?: return "Error: unknown ref $ref (run `phone snap` first)"
         val pkg = refPackages[ref].orEmpty()
@@ -1761,7 +1806,12 @@ class AatoAccessibilityService : AccessibilityService() {
         val cy = targetBounds.centerY.toFloat().coerceIn(2f, (sh - 2).toFloat())
 
         var tappedOk = false
-        val result = overlay.withOverlaySuspended(settleMs = 55L) {
+        val result = overlay.withOverlaySuspended(
+            settleMs = 55L,
+            isCancelled = isCancelled,
+            onSteered = { "Paused and skipped action: user sent a steering message — read the user's new instruction before acting." },
+            onCancelled = { "Tap cancelled" },
+        ) {
             val ok = dispatchTapGesture(cx, cy, if (longPress) 650L else 75L)
             if (ok) {
                 tappedOk = true
@@ -1782,7 +1832,12 @@ class AatoAccessibilityService : AccessibilityService() {
         return result
     }
 
-    fun clickRef(ref: String, policy: PolicyGuard, approved: Boolean): String {
+    fun clickRef(
+        ref: String,
+        policy: PolicyGuard,
+        approved: Boolean,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val node = refNodes[ref] ?: return "Error: unknown ref $ref (run `phone snap` first)"
         val pkg = refPackages[ref].orEmpty()
@@ -1795,16 +1850,27 @@ class AatoAccessibilityService : AccessibilityService() {
             }
             return "Clicked $ref \"$label\" via accessibility action"
         }
-        return tapRef(ref, policy, longPress = false, approved = approved)
+        return tapRef(ref, policy, longPress = false, approved = approved, isCancelled = isCancelled)
     }
 
-    fun tapPoint(x: Int, y: Int, policy: PolicyGuard, longPress: Boolean): String {
+    fun tapPoint(
+        x: Int,
+        y: Int,
+        policy: PolicyGuard,
+        longPress: Boolean,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val st = getCurrentState()
         if (policy.isBlocked(st.packageName)) return "BLOCKED: ${st.packageName} is restricted."
         val (px, py) = resolvePoint(x, y)
         var tappedOk = false
-        val result = overlay.withOverlaySuspended(settleMs = 55L) {
+        val result = overlay.withOverlaySuspended(
+            settleMs = 55L,
+            isCancelled = isCancelled,
+            onSteered = { "Paused and skipped action: user sent a steering message — read the user's new instruction before acting." },
+            onCancelled = { "Tap cancelled" },
+        ) {
             val ok = dispatchTapGesture(px, py, if (longPress) 650L else 75L)
             tappedOk = ok
             if (ok) "Tapped ($x,$y) -> px(${px.toInt()},${py.toInt()})" else "Tap failed at ($x,$y)"
@@ -1821,6 +1887,7 @@ class AatoAccessibilityService : AccessibilityService() {
         scroll: Boolean,
         policy: PolicyGuard,
         approved: Boolean,
+        isCancelled: () -> Boolean = { false },
     ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val needle = query.trim()
@@ -1828,18 +1895,22 @@ class AatoAccessibilityService : AccessibilityService() {
         val snap = captureSnapshot(policy, includeAll = false)
         if (snap.blockedByPolicy) return snap.toCompactText()
         findBestTextMatch(snap.elements, needle, exact)?.let { match ->
-            return tapRef(match.ref, policy, longPress = false, approved = approved)
+            return tapRef(match.ref, policy, longPress = false, approved = approved, isCancelled = isCancelled)
         }
         if (!scroll) return "Text not found: \"$needle\""
 
         var prevFp = scrollTargetFingerprint(targetRef = null, horizontal = false, policy = policy)
         for (attempt in 1..10) {
-            swipeSmart("up", 420L, policy)
+            if (isCancelled()) return "Tap cancelled"
+            val swipeRes = swipeSmart("up", 420L, policy, isCancelled = isCancelled)
+            if (swipeRes.startsWith("Paused and skipped") || swipeRes.endsWith("cancelled", ignoreCase = true)) {
+                return swipeRes
+            }
             runCatching { Thread.sleep(200L) }
             val nextSnap = captureSnapshot(policy, includeAll = false)
             if (nextSnap.blockedByPolicy) return nextSnap.toCompactText()
             findBestTextMatch(nextSnap.elements, needle, exact)?.let { match ->
-                return tapRef(match.ref, policy, longPress = false, approved = approved)
+                return tapRef(match.ref, policy, longPress = false, approved = approved, isCancelled = isCancelled)
             }
             val nextFp = scrollTargetFingerprint(targetRef = null, horizontal = false, policy = policy)
             if (prevFp.isNotEmpty() && !ScrollHelper.didScrollMove(prevFp, nextFp)) break
@@ -1854,6 +1925,7 @@ class AatoAccessibilityService : AccessibilityService() {
         maxSwipes: Int,
         policy: PolicyGuard,
         targetRef: String? = null,
+        isCancelled: () -> Boolean = { false },
     ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val needle = query.trim()
@@ -1865,8 +1937,11 @@ class AatoAccessibilityService : AccessibilityService() {
         val limit = maxSwipes.coerceIn(1, 20)
         var prevFp = scrollTargetFingerprint(targetRef = targetRef, horizontal = swipeDir.isHorizontal, policy = policy)
         for (attempt in 1..limit) {
-            val res = swipeSmart(swipeDir.wireName, 420L, policy, targetRef = targetRef)
-            if (res.startsWith("Error:") || res.startsWith("BLOCKED:")) return res
+            if (isCancelled()) return "Scroll cancelled"
+            val res = swipeSmart(swipeDir.wireName, 420L, policy, targetRef = targetRef, isCancelled = isCancelled)
+            if (res.startsWith("Error:") || res.startsWith("BLOCKED:") || res.startsWith("Paused and skipped") || res.endsWith("cancelled", ignoreCase = true)) {
+                return res
+            }
             runCatching { Thread.sleep(200L) }
             if (peekWindowsForText(needle)) {
                 return "Found \"$needle\" after $attempt swipe(s)"
@@ -1916,7 +1991,14 @@ class AatoAccessibilityService : AccessibilityService() {
         return false
     }
 
-    fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean, policy: PolicyGuard): String {
+    fun typeInto(
+        ref: String,
+        text: String,
+        clear: Boolean,
+        submit: Boolean,
+        policy: PolicyGuard,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) {
             return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         }
@@ -1948,9 +2030,16 @@ class AatoAccessibilityService : AccessibilityService() {
                 if (it.width() > 0 && it.height() > 0) SurfaceDriver.Bounds(it.left, it.top, it.right, it.bottom) else null
             }
             if (bounds != null) {
-                overlay.withOverlaySuspended(settleMs = 35L) {
+                val interrupted = overlay.withOverlaySuspended(
+                    settleMs = 35L,
+                    isCancelled = isCancelled,
+                    onSteered = { "Paused and skipped action: user sent a steering message — read the user's new instruction before acting." },
+                    onCancelled = { "Type cancelled" },
+                ) {
                     dispatchTapGesture(bounds.centerX.toFloat(), bounds.centerY.toFloat(), 65L)
+                    null
                 }
+                if (interrupted != null) return interrupted
             }
             // Poll FOCUS_INPUT every 50ms up to 350ms so WebViews / Compose / Flutter finish focusing
             var focusedNode: AccessibilityNodeInfo? = null
@@ -2115,13 +2204,24 @@ class AatoAccessibilityService : AccessibilityService() {
      * - Auto-selects the best scrollable container ranked by window Z-order, focus, axis match, and area
      * - Verifies scroll movement against the target container's own subtree (not fixed headers) before firing a11y fallback
      */
-    fun swipeSmart(direction: String, durationMs: Long, policy: PolicyGuard, targetRef: String? = null): String {
+    fun swipeSmart(
+        direction: String,
+        durationMs: Long,
+        policy: PolicyGuard,
+        targetRef: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val swipeDir = ScrollHelper.SwipeDirection.fromSwipeArg(direction)
             ?: return "Unknown swipe direction: $direction (use up|down|left|right)"
         val dir = swipeDir.wireName
         var feedbackCoords: Quad? = null
-        val result = overlay.withOverlaySuspended(settleMs = 55L) {
+        val result = overlay.withOverlaySuspended(
+            settleMs = 55L,
+            isCancelled = isCancelled,
+            onSteered = { "Paused and skipped action: user sent a steering message — read the user's new instruction before acting." },
+            onCancelled = { "Swipe cancelled" },
+        ) {
             val st = getCurrentState()
             if (policy.isBlocked(st.packageName)) return@withOverlaySuspended "BLOCKED: ${st.packageName} is restricted."
 
@@ -2344,14 +2444,27 @@ class AatoAccessibilityService : AccessibilityService() {
         return node to selected.clippedBounds
     }
 
-    fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, policy: PolicyGuard): String {
+    fun swipeCoords(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        durationMs: Long,
+        policy: PolicyGuard,
+        isCancelled: () -> Boolean = { false },
+    ): String {
         if (AatoControlManager.isDeviceLocked(this)) return "BLOCKED: Device is locked — Aato does not operate on the lockscreen."
         val st = getCurrentState()
         if (policy.isBlocked(st.packageName)) return "BLOCKED: ${st.packageName} is restricted."
         val (px1, py1) = resolvePoint(x1, y1)
         val (px2, py2) = resolvePoint(x2, y2)
         var swipedOk = false
-        val result = overlay.withOverlaySuspended(settleMs = 55L) {
+        val result = overlay.withOverlaySuspended(
+            settleMs = 55L,
+            isCancelled = isCancelled,
+            onSteered = { "Paused and skipped action: user sent a steering message — read the user's new instruction before acting." },
+            onCancelled = { "Swipe cancelled" },
+        ) {
             val ok = dispatchSwipeGesture(px1, py1, px2, py2, durationMs.coerceIn(120L, 1500L))
             swipedOk = ok
             if (ok) "Swiped (${px1.toInt()},${py1.toInt()})->(${px2.toInt()},${py2.toInt()})" else "Swipe cancelled"

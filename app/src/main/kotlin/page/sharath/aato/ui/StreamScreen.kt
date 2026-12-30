@@ -41,6 +41,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import page.sharath.aato.ui.theme.AatoShapes
 import kotlin.math.abs
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -437,10 +438,13 @@ fun StreamScreen(
     val focusManager = LocalFocusManager.current
     val streamHazeState = rememberHazeState()
 
-    // Dismiss soft keyboard cleanly when user scrolls through the conversation
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress) {
-            focusManager.clearFocus()
+    // Dismiss soft keyboard cleanly ONLY when the user manually drags the conversation list
+    // (never on programmatic auto-scroll triggered by live agent updates).
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                focusManager.clearFocus()
+            }
         }
     }
 
