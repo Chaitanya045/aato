@@ -3,6 +3,9 @@ package page.sharath.aato.core
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -144,15 +147,29 @@ class AgentSession(
         private const val COMPACT_CONTEXT_CHAR_BUDGET = 95_000
         private const val COMPACT_KEEP_TAIL_MESSAGES = 16
         private const val ESTIMATED_IMAGE_CHAR_EQUIVALENT = 4_000
+        private const val MAX_UNFINISHED_PLAN_NUDGES = 2
+        private const val REPEAT_WINDOW_SIZE = 8
+        private val NOW_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, yyyy-MM-dd HH:mm z", Locale.ROOT)
+        private val REPEAT_ELAPSED_REGEX = Regex("\\(\\d+(?:\\.\\d+)?\\s*ms\\)|\\bin\\s+\\d+(?:\\.\\d+)?\\s*ms\\b", RegexOption.IGNORE_CASE)
+        private val REPEAT_SHOT_FILE_REGEX = Regex("shot-\\d+\\.jpg", RegexOption.IGNORE_CASE)
+        private val REPEAT_CLOCK_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?(?:\\s?[AP]M)?\\b", RegexOption.IGNORE_CASE)
+        private val REPEAT_WS_REGEX = Regex("\\s+")
+
+        internal fun normalizeForRepeatSignature(text: String): String = text
+            .replace(REPEAT_ELAPSED_REGEX, "(<ms>)")
+            .replace(REPEAT_SHOT_FILE_REGEX, "shot-<ts>.jpg")
+            .replace(REPEAT_CLOCK_REGEX, "<time>")
+            .replace(REPEAT_WS_REGEX, " ")
+            .trim()
 
         private val STATIC_SYSTEM_PROMPT = """
 You are Aato, an autonomous personal AI agent running directly on the user's Android phone.
 You can inspect and control apps on screen, query local data (Notification Ledger, Calendar, Contacts, SMS, Clipboard, Device Info, Active Notifications), and read/edit/search persistent files in `/memory/`.
 
 ## Operating Principles
-- **Act, verify, adapt:** Use `--snap` on UI actions (`phone tap @e4 --snap`, `phone tap_text "Submit" --snap`, `phone scroll down --snap`) to act and capture the updated UI tree in a single step! If a tap or scroll leaves the screen unchanged, switch strategy immediately (`phone screenshot` + normalized `0..1000` coords, `phone click @eN`, `phone tap_text`, or `phone scroll_to`).
+- **Act, verify, adapt:** When an `[Initial Screen Snapshot]` is already provided with the user's message, act directly on its `@eN` refs instead of spending Step 1 on a redundant `phone snap`. Use `--snap` on UI actions (`phone tap @e4 --snap`, `phone tap_text "Submit" --snap`, `phone scroll down --snap`) to act and capture the updated UI tree in a single step! If a tap or scroll leaves the screen unchanged, switch strategy immediately (`phone screenshot` + normalized `0..1000` coords, `phone click @eN`, `phone tap_text`, or `phone scroll_to`).
 - **Plan multi-step work:** For tasks with 3+ steps, call `plan` early with concise items and update item statuses (`in_progress`, `completed`, `failed`) as you progress so the user sees a crisp live checklist.
-- **Tree + Vision together:** Use `phone snap` / `phone find` for fast structured refs, and call `phone screenshot` freely whenever visual layout, icons, images, charts, unlabeled buttons, webviews, or complex UI matter — screenshots include Set-of-Mark `@eN` labels AND accept `0..1000` normalized `phone tap x y`.
+- **Tree + Vision together:** Use `phone snap` / `phone find` for fast structured refs, and call `phone screenshot` freely whenever visual layout, icons, images, charts, unlabeled buttons, webviews, or complex UI matter — screenshots include BOTH Set-of-Mark `@eN` labels AND their paired `@eN` text legend, and accept `0..1000` normalized `phone tap x y`.
 - **Data-first for bookings, bills & payments:** Check `data notifications`, `data active_notifs`, `data calendar`, `data contacts`, `data sms`, `data clipboard`, and `data device` before opening slow apps.
 - **Persistent `/memory/`:**
   - Use `read`, `write`, `edit` (surgical search-and-replace), and `memory_search` for `/memory/values.md`, `/memory/notes/<topic>.md`, `/memory/ledger/`, and `/memory/skills/<app>.md` (zero bash quoting issues!).
@@ -282,6 +299,13 @@ You can inspect and control apps on screen, query local data (Notification Ledge
             while (idx < messages.length() && messages.optJSONObject(idx)?.optString("role") != "user") {
                 idx++
             }
+            if (idx >= messages.length()) {
+                // Single-turn tool-only loops have no intermediate user message; slice at the first non-tool boundary.
+                idx = startIdx.coerceAtLeast(1)
+                while (idx < messages.length() && messages.optJSONObject(idx)?.optString("role") == "tool") {
+                    idx++
+                }
+            }
             for (i in idx until messages.length()) {
                 val m = messages.optJSONObject(i) ?: continue
                 if (m.optString("role") == "user" && m.optJSONArray("content") != null) {
@@ -332,19 +356,62 @@ You can inspect and control apps on screen, query local data (Notification Ledge
             initialized = true
         }
 
-        val currentState = runCatching { driver.getState() }.getOrNull()
-        if (currentState != null && currentState.packageName.isNotBlank() && currentState.packageName != ownPackageName) {
-            lastNonSelfPackage = currentState.packageName
+        var currentState = runCatching { driver.getState() }.getOrNull()
+        // When AatoAccessibilityService just enabled FLAG_RETRIEVE_INTERACTIVE_WINDOWS on run start,
+        // system_server can take ~40-80ms before `windows` populates; retry once cleanly.
+        if (currentState != null && (currentState.packageName.isBlank() || currentState.packageName == "unknown")) {
+            runCatching { Thread.sleep(80L) }
+            runCatching { driver.getState() }.getOrNull()?.let { currentState = it }
         }
-        val stateSummary = if (currentState != null) {
-            "[Screen: ${currentState.appLabel.ifBlank { currentState.packageName }} (${currentState.packageName}) · ${currentState.width}x${currentState.height}]"
+        val shouldTryInitialSnap = currentState == null || (
+            currentState.packageName != "android" &&
+                currentState.packageName != "com.android.systemui" &&
+                (ownPackageName.isBlank() || currentState.packageName != ownPackageName)
+            )
+        val initialSnapLegend: String? = if (shouldTryInitialSnap) {
+            var snap = runCatching { driver.snapshot(includeAll = false) }.getOrNull()
+            if (snap != null && !snap.blockedByPolicy && snap.elements.isEmpty() &&
+                (snap.state.packageName.isBlank() || snap.state.packageName == "unknown")
+            ) {
+                runCatching { Thread.sleep(80L) }
+                snap = runCatching { driver.snapshot(includeAll = false) }.getOrNull()
+            }
+            val valid = snap?.takeIf {
+                !it.blockedByPolicy &&
+                    it.elements.isNotEmpty() &&
+                    it.state.packageName.isNotBlank() &&
+                    it.state.packageName != "unknown" &&
+                    it.state.packageName != "android" &&
+                    it.state.packageName != "com.android.systemui" &&
+                    (ownPackageName.isBlank() || it.state.packageName != ownPackageName)
+            }
+            if (valid != null) {
+                currentState = valid.state
+            }
+            valid?.toCompactLegend()
+        } else {
+            null
+        }
+        val resolvedState = currentState
+        if (resolvedState != null && resolvedState.packageName.isNotBlank() && resolvedState.packageName != ownPackageName) {
+            lastNonSelfPackage = resolvedState.packageName
+        }
+        val stateSummary = if (resolvedState != null) {
+            "[Screen: ${resolvedState.appLabel.ifBlank { resolvedState.packageName }} (${resolvedState.packageName}) · ${resolvedState.width}x${resolvedState.height}]"
         } else {
             "[Screen: unavailable]"
         }
+        val nowSummary = runCatching { "[Now: ${ZonedDateTime.now().format(NOW_FORMATTER)}]" }.getOrDefault("")
 
         val injectedSkills = mutableSetOf<String>()
         val dynamicContext = buildString {
             append(stateSummary)
+            if (nowSummary.isNotEmpty()) {
+                append('\n').append(nowSummary)
+            }
+            if (!initialSnapLegend.isNullOrBlank()) {
+                append("\n\n[Initial Screen Snapshot]\n").append(initialSnapLegend)
+            }
             currentPlan?.takeIf { it.items.isNotEmpty() }?.let { plan ->
                 append("\n[Active Plan: ").append(plan.progressLabel()).append("]")
                 for (item in plan.items) {
@@ -357,9 +424,9 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                     append("\n\n[Memory & Skills Index]\n").append(memCtx)
                 }
             }
-            if (currentState != null) {
+            if (resolvedState != null) {
                 val matchedSkill = runCatching {
-                    memory.findMatchingSkill(currentState.packageName, currentState.appLabel)
+                    memory.findMatchingSkill(resolvedState.packageName, resolvedState.appLabel)
                 }.getOrNull()
                 if (matchedSkill != null) {
                     injectedSkills.add(matchedSkill.first)
@@ -392,7 +459,12 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         var step = 0
         var lastRepeatSig = ""
         var repeatCount = 0
+        val recentRepeatSigs = ArrayDeque<String>()
+        var unfinishedPlanNudges = 0
         val screenDiffTracker = ScreenDiffTracker()
+        if (!initialSnapLegend.isNullOrBlank()) {
+            screenDiffTracker.seedBaselineSnapshot(initialSnapLegend)
+        }
 
         while (maxStepsPerTurn <= 0 || step < maxStepsPerTurn) {
             step++
@@ -453,7 +525,26 @@ You can inspect and control apps on screen, query local data (Notification Ledge
             messages.put(resp.rawAssistantMessage)
 
             if (resp.toolCalls.isEmpty()) {
-                val payload = DonePayload("Done", resp.content?.trim().orEmpty())
+                val plainBody = resp.content?.trim().orEmpty()
+                val unfinished = currentPlan?.items?.filter {
+                    it.status == PlanStatus.PENDING || it.status == PlanStatus.IN_PROGRESS
+                }.orEmpty()
+                val canNudge = unfinishedPlanNudges < MAX_UNFINISHED_PLAN_NUDGES &&
+                    (maxStepsPerTurn <= 0 || step < maxStepsPerTurn)
+                if (canNudge && (unfinished.isNotEmpty() || plainBody.isEmpty())) {
+                    unfinishedPlanNudges++
+                    val nudgeText = if (unfinished.isNotEmpty()) {
+                        val remaining = unfinished.joinToString("; ") { it.title }
+                        "[Harness note: Your active plan still has ${unfinished.size} unfinished item(s): $remaining. " +
+                            "Continue executing the next tool call, update `plan`, or call `done(title, body)` if finished or blocked.]"
+                    } else {
+                        "[Harness note: Empty response with no tool call. Call the next tool or call `done(title, body)` with your answer.]"
+                    }
+                    messages.put(JSONObject().put("role", "user").put("content", nudgeText))
+                    listener.onStatus("Continuing plan…", step, maxStepsPerTurn)
+                    continue
+                }
+                val payload = DonePayload("Done", plainBody)
                 saveHistory()
                 listener.onDone(payload)
                 return TurnResult(TurnResult.Outcome.DONE, done = payload, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
@@ -731,16 +822,21 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                             harnessHint = screenDiffTracker.observeShOutput(command, combined)
                         }
 
-                        val sig = "$command|${clipped.take(120)}"
+                        val sig = "$command|exit=${execRes.exitCode}|${normalizeForRepeatSignature(clipped).take(160)}"
                         if (sig == lastRepeatSig) {
                             repeatCount++
                         } else {
                             lastRepeatSig = sig
                             repeatCount = 1
                         }
-                        if (repeatCount >= 3) {
-                            repeatCount = 0
-                            harnessHint += "\n\n[Harness note: Identical command and output repeated 3 times — change strategy now (`phone screenshot`, `phone click`, different target, or `ask`).]"
+                        recentRepeatSigs.addLast(sig)
+                        while (recentRepeatSigs.size > REPEAT_WINDOW_SIZE) recentRepeatSigs.removeFirst()
+                        val windowHits = recentRepeatSigs.count { it == sig }
+                        val alreadyWarned = harnessHint.contains("Screen snapshot was identical") ||
+                            harnessHint.contains("Navigation loop detected")
+                        if (!alreadyWarned && (repeatCount >= 3 || windowHits >= 3)) {
+                            val times = maxOf(repeatCount, windowHits)
+                            harnessHint += "\n\n[Harness note: Identical command and output repeated $times times — change strategy now (`phone screenshot`, `phone click`, different target, or `ask`).]"
                         }
 
                         if (fgAfterState != null) {
@@ -952,7 +1048,30 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         // Batch-prune with hysteresis so every new screenshot doesn't mutate the prefix and bust KV cache.
         if (imageMsgIndices.size < IMAGE_PRUNE_HIGH_WATERMARK) return
         for (idx in MAX_RETAINED_IMAGES until imageMsgIndices.size) {
-            messages.put(imageMsgIndices[idx], JSONObject().put("role", "user").put("content", "[Earlier screenshot pruned]"))
+            val msgIdx = imageMsgIndices[idx]
+            val existing = messages.optJSONObject(msgIdx)
+            val contentArr = existing?.optJSONArray("content")
+            val preservedText = StringBuilder()
+            if (contentArr != null) {
+                for (j in 0 until contentArr.length()) {
+                    val part = contentArr.optJSONObject(j) ?: continue
+                    if (part.optString("type") == "text") {
+                        val txt = part.optString("text", "").trim()
+                        // Preserve real user prompt/context text (e.g. Turn 1 with attached image),
+                        // while collapsing boilerplate tool screenshot captions cleanly.
+                        if (txt.isNotEmpty() && !txt.startsWith("Live screen capture (")) {
+                            if (preservedText.isNotEmpty()) preservedText.append('\n')
+                            preservedText.append(txt)
+                        }
+                    }
+                }
+            }
+            val replacement = if (preservedText.isNotEmpty()) {
+                "$preservedText\n[Earlier screenshot pruned]"
+            } else {
+                "[Earlier screenshot pruned]"
+            }
+            messages.put(msgIdx, JSONObject().put("role", "user").put("content", replacement))
         }
     }
 
@@ -977,8 +1096,12 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         }
         if (eligible.size < PRUNE_BATCH_MIN_OUTPUTS && eligibleChars < PRUNE_BATCH_MIN_CHARS) return
         for ((m, content) in eligible) {
-            val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty()
-            m.put("content", "[pruned ${content.length} chars from earlier tool output | $firstLine]")
+            val previewLine = content.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.matches(Regex("^exit=\\d+$")) }
+                ?.take(120)
+                ?: content.lineSequence().firstOrNull { it.isNotBlank() }?.take(120).orEmpty()
+            m.put("content", "[pruned ${content.length} chars from earlier tool output | $previewLine]")
         }
     }
 
@@ -1036,7 +1159,8 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         while (tailStart < messages.length() - 2 && messages.optJSONObject(tailStart)?.optString("role") != "user") {
             tailStart++
         }
-        if (tailStart >= messages.length() - 2 && force) {
+        if (tailStart >= messages.length() - 2) {
+            // Single-turn tool loops may have no intermediate user message; fall back to the first non-tool boundary.
             tailStart = (messages.length() - keepTail).coerceAtLeast(2)
             while (tailStart < messages.length() - 1 && messages.optJSONObject(tailStart)?.optString("role") == "tool") {
                 tailStart++

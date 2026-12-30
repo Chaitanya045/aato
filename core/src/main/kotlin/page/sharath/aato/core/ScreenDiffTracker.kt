@@ -30,6 +30,18 @@ class ScreenDiffTracker {
     private val recentEdges = ArrayList<Edge>(RECENT_EDGE_WINDOW + 1)
 
     /**
+     * Seeds the initial baseline snapshot (e.g. from Turn-1 bootstrap) so a Step-1 no-op
+     * UI mutation is detected immediately without requiring an extra `phone snap`.
+     */
+    fun seedBaselineSnapshot(snapshotText: String) {
+        if (lastSnapshot != null) return
+        if (snapshotText.contains(BLOCKED_BY_POLICY_MARKER)) return
+        val parsed = parseSnapshotOrNull(snapshotText) ?: return
+        lastSnapshot = parsed
+        stagnantStreak = 0
+    }
+
+    /**
      * Unified entry point for any successful (`exitCode == 0`) `sh` command output.
      * Quote-aware segment analysis handles single commands, `&&`/`;` chains, and split
      * `phone tap` -> `phone snap` sequences without corrupting state on non-snapshot output.
