@@ -48,6 +48,7 @@ import java.io.File
  *  - `nested_hidden`: non-clickable text inside clickable card + `IMPORTANT_FOR_ACCESSIBILITY_NO` button
  *  - `webview_app`: real Android WebView with scrollable HTML transactions, search input, and button
  *  - `canvas_vision`: pure Canvas-drawn buttons with ZERO accessibility nodes (tests coordinate accuracy!)
+ *  - `micro_canvas_targets`: pure Canvas with 4 tiny adjacent 28dp colored icon buttons in bottom-right quadrant (tests `phone zoom` precision!)
  *  - `search_input`: search bar + IME submit
  */
 class TortureActivity : Activity() {
@@ -161,6 +162,7 @@ class TortureActivity : Activity() {
             "nested_hidden" -> buildNestedHiddenScreen()
             "webview_app" -> buildWebViewScreen()
             "canvas_vision" -> buildCanvasVisionScreen()
+            "micro_canvas_targets" -> buildMicroCanvasTargetsScreen()
             "search_input" -> buildSearchInputScreen()
             "a11y_scroll_fallback" -> buildA11yScrollFallbackScreen()
             "header_feed_scroll" -> buildHeaderFeedScrollScreen()
@@ -1783,5 +1785,104 @@ class TortureActivity : Activity() {
         )
 
         return outer
+    }
+
+    /**
+     * Issue #3 torture screen: pure Canvas with 4 tiny adjacent 28dp colored icon buttons in the
+     * bottom-right quadrant and ZERO accessibility nodes. Tests `phone zoom` + sparse-screen
+     * auto-vision hint accuracy on micro controls that blur on default 540px screenshots.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildMicroCanvasTargetsScreen(): View {
+        data class MicroTarget(
+            val id: String,
+            val symbol: String,
+            val color: Int,
+            val rect: RectF = RectF(),
+        )
+        val targets = listOf(
+            MicroTarget("RED_CLOSE", "✕", Color.parseColor("#EF4444")),
+            MicroTarget("AMBER_STAR", "★", Color.parseColor("#F59E0B")),
+            MicroTarget("GREEN_CHECK", "✓", Color.parseColor("#10B981")),
+            MicroTarget("BLUE_SHARE", "↗", Color.parseColor("#3B82F6")),
+        )
+        return object : View(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.WHITE
+                strokeWidth = dp(2).toFloat()
+            }
+            private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textAlign = Paint.Align.CENTER
+                textSize = dp(15).toFloat()
+            }
+            private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#E2E8F0")
+                textSize = dp(16).toFloat()
+            }
+            private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#94A3B8")
+                textSize = dp(13).toFloat()
+            }
+            private var lastHitId: String? = null
+
+            init {
+                filterTouchesWhenObscured = true
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawColor(Color.parseColor("#0F172A"))
+                canvas.drawText("Micro Canvas Targets (4 × 28dp)", dp(20).toFloat(), dp(44).toFloat(), titlePaint)
+                canvas.drawText(
+                    lastHitId?.let { "Last hit: $it" } ?: "4 adjacent 28dp icons in bottom-right quadrant",
+                    dp(20).toFloat(),
+                    dp(68).toFloat(),
+                    subPaint,
+                )
+
+                val btnSize = dp(28).toFloat()
+                val gap = dp(4).toFloat()
+                val totalW = btnSize * targets.size + gap * (targets.size - 1)
+                val startX = (width - dp(20) - totalW).coerceAtLeast(width * 0.52f)
+                val startY = (height * 0.80f).coerceAtMost(height - btnSize - dp(36))
+                val radius = dp(6).toFloat()
+
+                targets.forEachIndexed { idx, t ->
+                    val left = startX + idx * (btnSize + gap)
+                    t.rect.set(left, startY, left + btnSize, startY + btnSize)
+                    fillPaint.color = t.color
+                    canvas.drawRoundRect(t.rect, radius, radius, fillPaint)
+                    if (lastHitId == t.id) {
+                        canvas.drawRoundRect(t.rect, radius, radius, strokePaint)
+                    }
+                    val baseline = t.rect.centerY() - (iconPaint.descent() + iconPaint.ascent()) / 2f
+                    canvas.drawText(t.symbol, t.rect.centerX(), baseline, iconPaint)
+                }
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    val flags = event.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)
+                    if (flags != 0) {
+                        record("OBSCURED_TOUCH_BLOCKED", "Micro canvas dropped obscured touch", flags)
+                        return false
+                    }
+                    val hitTarget = targets.firstOrNull { it.rect.contains(event.x, event.y) }
+                    if (hitTarget != null) {
+                        lastHitId = hitTarget.id
+                        invalidate()
+                        record("MICRO_TARGET_HIT", "${hitTarget.id} x=${event.x.toInt()},y=${event.y.toInt()}")
+                    } else {
+                        record("MICRO_TARGET_MISS", "x=${event.x.toInt()},y=${event.y.toInt()}")
+                    }
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }
     }
 }

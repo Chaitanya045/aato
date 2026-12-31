@@ -203,6 +203,20 @@ interface SurfaceDriver {
     fun getState(): SurfaceState
     fun snapshot(includeAll: Boolean = false): Snapshot
     fun screenshot(maxWidth: Int = 540, quality: Int = 75): ScreenshotData
+    fun zoomScreenshot(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        maxWidth: Int = 720,
+        quality: Int = 82,
+    ): ScreenshotData = ScreenshotData(
+        mimeType = "image/jpeg",
+        base64 = "",
+        width = 0,
+        height = 0,
+        error = "Unsupported: zoomScreenshot",
+    )
 
     fun tapRef(ref: String, longPress: Boolean = false): String
     fun clickRef(ref: String): String = tapRef(ref, longPress = false)

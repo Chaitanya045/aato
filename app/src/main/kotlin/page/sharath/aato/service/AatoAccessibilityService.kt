@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import page.sharath.aato.AatoApp
+import page.sharath.aato.core.AutoVisionHeuristics
 import page.sharath.aato.core.BankingGuardPolicy
 import page.sharath.aato.core.LiveTargetResolver
 import page.sharath.aato.core.MidChainGuard
@@ -1115,6 +1116,532 @@ class AatoAccessibilityService : AccessibilityService() {
             "mode=display_fallback waitMs=${tCapStart - tFallbackStart} capMs=${tCapDone - tCapStart} procMs=${tEnd - tCapDone} totalMs=${tEnd - tFallbackStart} err=${out.error.orEmpty()}",
         )
         return out
+    }
+
+    /**
+     * Captures a full-resolution cropped close-up of `[x1, y1, x2, y2]` in global `0..1000`
+     * coordinates with crisp global `0..1000` border axis ticks so tiny controls stay razor sharp
+     * and directly tappable without coordinate guesswork.
+     */
+    fun captureZoomScreenshot(
+        policy: PolicyGuard,
+        scratchDir: File,
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        maxWidth: Int = 720,
+        quality: Int = 82,
+        isCancelled: () -> Boolean = { false },
+    ): SurfaceDriver.ScreenshotData {
+        if (AatoControlManager.isDeviceLocked(this)) {
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = false,
+                error = "Device is locked. Aato never captures screenshots on the lockscreen.",
+            )
+        }
+        val state = getCurrentState()
+        if (state.packageName == packageName) {
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = false,
+                error = "Foreground window is Aato's own chat UI. Open the target app with `phone open <app>` first before zooming.",
+            )
+        }
+        if (policy.isBlocked(state.packageName)) {
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = false,
+                error = "Screenshot blocked: ${state.packageName} is in Aato's blocked apps list.",
+            )
+        }
+
+        val snapForZoom = runCatching { captureSnapshotInternal(policy, includeAll = false) }.getOrNull()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val zoomedWindowComposite = tryCaptureZoomWindowCompositeApi34(
+                state = state,
+                snapForZoom = snapForZoom,
+                scratchDir = scratchDir,
+                x1 = x1,
+                y1 = y1,
+                x2 = x2,
+                y2 = y2,
+                maxWidth = maxWidth,
+                quality = quality,
+            )
+            if (zoomedWindowComposite != null) return zoomedWindowComposite
+        }
+
+        val tStart = System.currentTimeMillis()
+        val gap = tStart - lastScreenshotAtMs
+        if (gap in 0 until 360L) {
+            runCatching { Thread.sleep(360L - gap) }
+        }
+        val steeredZoomResult = {
+            RawCaptureAttempt(
+                bitmap = null,
+                errorResult = SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = false,
+                    error = "Paused and skipped zoom screenshot: user sent a steering message — read the user's new instruction before acting.",
+                ),
+                errorCode = -1,
+            )
+        }
+        val cancelledZoomResult = {
+            RawCaptureAttempt(
+                bitmap = null,
+                errorResult = SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = false,
+                    error = "Zoom screenshot cancelled",
+                ),
+                errorCode = -1,
+            )
+        }
+        var rawAttempt = overlay.withOverlaySuspended(
+            settleMs = 45L,
+            isCancelled = isCancelled,
+            onSteered = steeredZoomResult,
+            onCancelled = cancelledZoomResult,
+        ) {
+            captureRawBitmapOnce()
+        }
+        if (rawAttempt.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+            runCatching { Thread.sleep(400L) }
+            rawAttempt = overlay.withOverlaySuspended(
+                settleMs = 45L,
+                isCancelled = isCancelled,
+                onSteered = steeredZoomResult,
+                onCancelled = cancelledZoomResult,
+            ) {
+                captureRawBitmapOnce()
+            }
+        }
+        val fullBmp = rawAttempt.bitmap ?: return rawAttempt.errorResult ?: SurfaceDriver.ScreenshotData(
+            mimeType = "image/jpeg",
+            base64 = "",
+            width = 0,
+            height = 0,
+            isFlagSecureBlack = false,
+            error = "Zoom screenshot failed: missing bitmap",
+        )
+        var cropBmp: Bitmap? = null
+        try {
+            if (sampleCenterNonBlackRatio(fullBmp) < 0.03) {
+                return SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = true,
+                    notice = "App window (${state.packageName}) is protected by FLAG_SECURE (black screenshot). Use `phone snap`, `data` connectors, or call `ask`.",
+                )
+            }
+            val origW = fullBmp.width.coerceAtLeast(1)
+            val origH = fullBmp.height.coerceAtLeast(1)
+            val region = AutoVisionHeuristics.computeZoomRegion(x1, y1, x2, y2, origW, origH)
+            cropBmp = Bitmap.createBitmap(
+                fullBmp,
+                region.pxLeft,
+                region.pxTop,
+                region.pxWidth.coerceAtMost(origW - region.pxLeft).coerceAtLeast(1),
+                region.pxHeight.coerceAtMost(origH - region.pxTop).coerceAtLeast(1),
+            )
+            fullBmp.recycle()
+            return finalizeZoomCropBitmap(
+                cropBmp = cropBmp,
+                region = region,
+                origW = origW,
+                origH = origH,
+                snapForZoom = snapForZoom,
+                scratchDir = scratchDir,
+                maxWidth = maxWidth,
+                quality = quality,
+            )
+        } catch (t: Throwable) {
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = "",
+                width = 0,
+                height = 0,
+                isFlagSecureBlack = false,
+                error = "Zoom screenshot failed: ${t.message ?: t.javaClass.simpleName}",
+            )
+        } finally {
+            if (!fullBmp.isRecycled) fullBmp.recycle()
+            if (cropBmp != null && !cropBmp.isRecycled) cropBmp.recycle()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun tryCaptureZoomWindowCompositeApi34(
+        state: SurfaceDriver.SurfaceState,
+        snapForZoom: SurfaceDriver.Snapshot?,
+        scratchDir: File,
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        maxWidth: Int,
+        quality: Int,
+    ): SurfaceDriver.ScreenshotData? {
+        val (displayW, displayH) = screenSize()
+        val rawWindows = runCatching { windows }.getOrNull() ?: return null
+        val specs = ArrayList<WindowScreenshotPlanner.WindowSpec>(rawWindows.size)
+        val rect = Rect()
+        for (win in rawWindows) {
+            runCatching {
+                win.getBoundsInScreen(rect)
+                val pkg = runCatching { win.root?.packageName?.toString().orEmpty() }.getOrDefault("")
+                specs.add(
+                    WindowScreenshotPlanner.WindowSpec(
+                        id = win.id,
+                        type = mapWindowType(win.type),
+                        layer = win.layer,
+                        displayId = win.displayId,
+                        bounds = WindowScreenshotPlanner.RectI(rect.left, rect.top, rect.right, rect.bottom),
+                        packageName = pkg,
+                    ),
+                )
+            }
+        }
+        val plan = WindowScreenshotPlanner.plan(
+            windows = specs,
+            displayWidth = displayW,
+            displayHeight = displayH,
+            targetDisplayId = Display.DEFAULT_DISPLAY,
+            maxWidth = displayW,
+        )
+        if (plan is WindowScreenshotPlanner.ScreenshotPlan.FallbackToDisplay) return null
+        val compositePlan = plan as WindowScreenshotPlanner.ScreenshotPlan.UseWindowComposite
+
+        val now = System.currentTimeMillis()
+        var maxWaitMs = 0L
+        for (spec in compositePlan.windows) {
+            val prev = lastWindowScreenshotAtMs[spec.id] ?: continue
+            val gap = now - prev
+            if (gap in 0 until 350L) {
+                val need = 350L - gap
+                if (need > maxWaitMs) maxWaitMs = need
+            }
+        }
+        if (maxWaitMs > 0L) {
+            runCatching { Thread.sleep(maxWaitMs) }
+        }
+
+        val outcomes = AtomicReferenceArray<WindowCaptureOutcome?>(compositePlan.windows.size)
+        val allIndices = compositePlan.windows.indices.toList()
+        if (!captureWindowBatchApi34(compositePlan.windows, allIndices, outcomes)) {
+            recycleWindowOutcomes(outcomes)
+            return null
+        }
+
+        var hasSecure = false
+        for (i in 0 until outcomes.length()) {
+            if (outcomes.get(i) is WindowCaptureOutcome.SecureBlocked) {
+                hasSecure = true
+                break
+            }
+        }
+        if (!hasSecure) {
+            val retryIndices = ArrayList<Int>()
+            for (i in 0 until outcomes.length()) {
+                val item = outcomes.get(i)
+                if (item is WindowCaptureOutcome.Failed && item.errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                    retryIndices.add(i)
+                }
+            }
+            if (retryIndices.isNotEmpty()) {
+                runCatching { Thread.sleep(380L) }
+                if (!captureWindowBatchApi34(compositePlan.windows, retryIndices, outcomes)) {
+                    recycleWindowOutcomes(outcomes)
+                    return null
+                }
+            }
+        }
+
+        for (i in 0 until outcomes.length()) {
+            val item = outcomes.get(i)
+            if (item is WindowCaptureOutcome.SecureBlocked) {
+                recycleWindowOutcomes(outcomes)
+                val pkg = item.spec.packageName.ifBlank { state.packageName }
+                return SurfaceDriver.ScreenshotData(
+                    mimeType = "image/jpeg",
+                    base64 = "",
+                    width = 0,
+                    height = 0,
+                    isFlagSecureBlack = true,
+                    notice = "App window ($pkg) is protected by FLAG_SECURE. Use `phone snap`, `data` connectors, or call `ask`.",
+                )
+            }
+        }
+
+        val capturedRects = ArrayList<WindowScreenshotPlanner.RectI>(outcomes.length())
+        for (i in 0 until outcomes.length()) {
+            val item = outcomes.get(i)
+            val spec = compositePlan.windows[i]
+            if (item is WindowCaptureOutcome.Captured) {
+                capturedRects.add(spec.bounds)
+            } else if (!WindowScreenshotPlanner.isThinSystemBarChrome(spec, displayH)) {
+                recycleWindowOutcomes(outcomes)
+                return null
+            }
+        }
+        val displayRect = WindowScreenshotPlanner.RectI(0, 0, displayW, displayH)
+        val capturedCoverage = WindowScreenshotPlanner.computeUnionArea(capturedRects, displayRect).toDouble() /
+            (displayW.toLong() * displayH.toLong()).coerceAtLeast(1L).toDouble()
+        if (capturedCoverage < WindowScreenshotPlanner.DEFAULT_MIN_COVERAGE_RATIO) {
+            recycleWindowOutcomes(outcomes)
+            return null
+        }
+
+        val region = AutoVisionHeuristics.computeZoomRegion(x1, y1, x2, y2, displayW, displayH)
+        var cropBmp: Bitmap? = null
+        try {
+            cropBmp = Bitmap.createBitmap(region.pxWidth, region.pxHeight, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(cropBmp)
+            canvas.drawColor(Color.BLACK)
+            canvas.translate(-region.pxLeft.toFloat(), -region.pxTop.toFloat())
+            val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val dstRect = RectF()
+            for (i in 0 until outcomes.length()) {
+                val item = outcomes.getAndSet(i, null) as? WindowCaptureOutcome.Captured ?: continue
+                val bmp = item.bitmap
+                try {
+                    val placement = WindowScreenshotPlanner.computePlacement(
+                        window = item.spec,
+                        bufferWidth = bmp.width,
+                        bufferHeight = bmp.height,
+                        displayWidth = displayW,
+                        displayHeight = displayH,
+                    )
+                    dstRect.set(
+                        placement.left.toFloat(),
+                        placement.top.toFloat(),
+                        placement.right.toFloat(),
+                        placement.bottom.toFloat(),
+                    )
+                    canvas.drawBitmap(bmp, null, dstRect, filterPaint)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+            return finalizeZoomCropBitmap(
+                cropBmp = cropBmp,
+                region = region,
+                origW = displayW,
+                origH = displayH,
+                snapForZoom = snapForZoom,
+                scratchDir = scratchDir,
+                maxWidth = maxWidth,
+                quality = quality,
+            )
+        } catch (_: Throwable) {
+            recycleWindowOutcomes(outcomes)
+            return null
+        } finally {
+            if (cropBmp != null && !cropBmp.isRecycled) cropBmp.recycle()
+        }
+    }
+
+    private fun finalizeZoomCropBitmap(
+        cropBmp: Bitmap,
+        region: AutoVisionHeuristics.ZoomRegion,
+        origW: Int,
+        origH: Int,
+        snapForZoom: SurfaceDriver.Snapshot?,
+        scratchDir: File,
+        maxWidth: Int,
+        quality: Int,
+    ): SurfaceDriver.ScreenshotData {
+        val leftBarW = 44
+        val topBarH = 28
+        val srcW = cropBmp.width.coerceAtLeast(1)
+        val srcH = cropBmp.height.coerceAtLeast(1)
+        val maxContentW = (maxWidth - leftBarW).coerceAtLeast(180)
+        var contentW = when {
+            srcW > maxContentW -> maxContentW
+            srcW < 280 -> minOf(maxContentW, srcW * 2)
+            else -> srcW
+        }
+        var contentH = Math.round(srcH * (contentW.toDouble() / srcW.toDouble())).toInt().coerceAtLeast(80)
+        val maxContentH = 1400
+        if (contentH > maxContentH) {
+            val scale = maxContentH.toDouble() / contentH.toDouble()
+            contentH = maxContentH
+            contentW = Math.round(contentW * scale).toInt().coerceAtLeast(120)
+        }
+
+        val outW = leftBarW + contentW
+        val outH = topBarH + contentH
+        var annotated: Bitmap? = null
+        try {
+            annotated = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(annotated)
+            canvas.drawColor(Color.parseColor("#0F172A"))
+            canvas.drawBitmap(
+                cropBmp,
+                null,
+                Rect(leftBarW, topBarH, outW, outH),
+                Paint(Paint.FILTER_BITMAP_FLAG),
+            )
+
+            drawZoomCoordinateAxes(
+                canvas = canvas,
+                region = region,
+                origW = origW,
+                origH = origH,
+                leftBarW = leftBarW,
+                topBarH = topBarH,
+                contentW = contentW,
+                contentH = contentH,
+            )
+
+            val baos = ByteArrayOutputStream()
+            annotated.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            val bytes = baos.toByteArray()
+
+            scratchDir.mkdirs()
+            val shotFile = File(scratchDir, "shot-${System.currentTimeMillis()}.jpg")
+            runCatching { shotFile.writeBytes(bytes) }
+            runCatching {
+                executor.execute {
+                    runCatching {
+                        scratchDir.listFiles { f -> f.isFile && f.name.startsWith("shot-") && f.name.endsWith(".jpg") }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.drop(12)
+                            ?.forEach { it.delete() }
+                    }
+                }
+            }
+
+            return SurfaceDriver.ScreenshotData(
+                mimeType = "image/jpeg",
+                base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+                width = outW,
+                height = outH,
+                savedPath = "/memory/scratch/${shotFile.name}",
+                snapshotText = snapForZoom?.let { AutoVisionHeuristics.formatZoomLegend(it, region) },
+            )
+        } finally {
+            if (annotated != null && !annotated.isRecycled) annotated.recycle()
+        }
+    }
+
+    private fun drawZoomCoordinateAxes(
+        canvas: Canvas,
+        region: AutoVisionHeuristics.ZoomRegion,
+        origW: Int,
+        origH: Int,
+        leftBarW: Int,
+        topBarH: Int,
+        contentW: Int,
+        contentH: Int,
+    ) {
+        val outW = leftBarW + contentW
+        val outH = topBarH + contentH
+        val cropSpanW = (region.pxRight - region.pxLeft).coerceAtLeast(1).toDouble()
+        val cropSpanH = (region.pxBottom - region.pxTop).coerceAtLeast(1).toDouble()
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f
+        }
+        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#38BDF8")
+            strokeWidth = 2f
+        }
+        val gridDarkPaint = Paint().apply {
+            color = Color.argb(45, 0, 0, 0)
+            strokeWidth = 1f
+        }
+        val gridLightPaint = Paint().apply {
+            color = Color.argb(65, 255, 255, 255)
+            strokeWidth = 1f
+        }
+        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+        val yLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textAlign = Paint.Align.RIGHT
+        }
+        val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#94A3B8")
+            textSize = 10f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+        }
+
+        // Crisp border separating rulers from screen pixels
+        canvas.drawLine(leftBarW.toFloat(), topBarH.toFloat(), outW.toFloat(), topBarH.toFloat(), borderPaint)
+        canvas.drawLine(leftBarW.toFloat(), topBarH.toFloat(), leftBarW.toFloat(), outH.toFloat(), borderPaint)
+        canvas.drawText("0..1k", leftBarW / 2f, topBarH / 2f + 4f, cornerPaint)
+
+        // Top X-axis ticks in global 0..1000 coordinates
+        val xTicks = AutoVisionHeuristics.chooseAxisTicks(region.x1, region.x2)
+        var lastXLabelRight = Float.NEGATIVE_INFINITY
+        for (gx in xTicks) {
+            val srcPx = (gx.toDouble() * origW) / 1000.0
+            val frac = ((srcPx - region.pxLeft) / cropSpanW).coerceIn(0.0, 1.0)
+            val cx = (leftBarW + frac * contentW).toFloat()
+            canvas.drawLine(cx, (topBarH - 7).toFloat(), cx, topBarH.toFloat(), tickPaint)
+            if (frac in 0.01..0.99) {
+                canvas.drawLine(cx + 1f, topBarH.toFloat(), cx + 1f, outH.toFloat(), gridDarkPaint)
+                canvas.drawLine(cx, topBarH.toFloat(), cx, outH.toFloat(), gridLightPaint)
+            }
+            val text = gx.toString()
+            val halfW = labelPaint.measureText(text) / 2f
+            val tx = cx.coerceIn(leftBarW + halfW + 2f, outW - halfW - 2f)
+            if (tx - halfW >= lastXLabelRight + 6f) {
+                canvas.drawText(text, tx, (topBarH - 10).toFloat(), labelPaint)
+                lastXLabelRight = tx + halfW
+            }
+        }
+
+        // Left Y-axis ticks in global 0..1000 coordinates
+        val yTicks = AutoVisionHeuristics.chooseAxisTicks(region.y1, region.y2)
+        var lastYLabelBottom = Float.NEGATIVE_INFINITY
+        for (gy in yTicks) {
+            val srcPy = (gy.toDouble() * origH) / 1000.0
+            val frac = ((srcPy - region.pxTop) / cropSpanH).coerceIn(0.0, 1.0)
+            val cy = (topBarH + frac * contentH).toFloat()
+            canvas.drawLine((leftBarW - 7).toFloat(), cy, leftBarW.toFloat(), cy, tickPaint)
+            if (frac in 0.01..0.99) {
+                canvas.drawLine(leftBarW.toFloat(), cy + 1f, outW.toFloat(), cy + 1f, gridDarkPaint)
+                canvas.drawLine(leftBarW.toFloat(), cy, outW.toFloat(), cy, gridLightPaint)
+            }
+            val text = gy.toString()
+            val ty = (cy + 4f).coerceIn(topBarH + 11f, outH - 3f)
+            if (ty - 12f >= lastYLabelBottom + 4f) {
+                canvas.drawText(text, (leftBarW - 9).toFloat(), ty, yLabelPaint)
+                lastYLabelBottom = ty
+            }
+        }
     }
 
     private sealed class WindowCaptureOutcome {

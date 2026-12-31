@@ -189,6 +189,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
 - `phone state` — current foreground app, display, screen size, IME state
 - `phone snap [--all]` | `phone find <query...>` — UI elements (`@e1`, `@e2`...) with 0..1000 coords
 - `phone screenshot` — live screenshot with Set-of-Mark `@eN` tags (auto-detects `FLAG_SECURE`)
+- `phone zoom <x1> <y1> <x2> <y2>` — full-resolution close-up of a 0..1000 region with global 0..1000 border ticks for tiny controls
 - `phone tap <@ref | x y> [--snap]` | `phone click <@ref> [--snap]` | `phone longpress <@ref | x y> [--snap]`
 - `phone tap_text <query...> [--exact] [--scroll] [--snap]` | `phone scroll_to [@ref] <query...> [--dir down|up|left|right] [--max 5] [--snap]`
 - `phone type <@ref | @focused> <text> [--clear] [--submit] [--snap]`
