@@ -12,7 +12,7 @@ import java.security.MessageDigest
  * `<untrusted_screen_data>`, SMS, or notifications can never overwrite `systemprompt.md` or
  * erase safety guardrails.
  *
- * Maps directly onto Google Research Harness²'s always-on components (`systemprompt.md`,
+ * Maps directly onto Aato's editable always-on harness components (`systemprompt.md`,
  * `guardrails.md`, `tool_descriptions/tool_guidance.md`, `LongTermMEMORY.md`) while remaining
  * 100% backward-compatible: when [harnessDir] is null, absent, or empty, [composeSystemPrompt]
  * returns [defaultSystemPrompt] byte-for-byte so provider KV prompt caching stays warm.

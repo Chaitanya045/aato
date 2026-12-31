@@ -4,7 +4,6 @@
 .agents/
 .cloudflare/
 .tmp/
-.venv-harness2/
 runs/
 __pycache__/
 *.pyc
