@@ -202,20 +202,26 @@ class MemoryStore(rootDir: Path) {
             .toSet()
 
         val skillFiles = listFiles(includeScratch = false)
-            .filter { it.startsWith("skills/") && it.endsWith(".md") }
+            .filter { rel ->
+                rel.startsWith("skills/") && (rel.endsWith(".md") && (rel.count { it == '/' } == 1 || rel.endsWith("/SKILL.md")))
+            }
 
         var bestMatch: Pair<Int, String>? = null
         for (rel in skillFiles) {
-            val fileSlug = rel.removePrefix("skills/").removeSuffix(".md")
+            val fileSlug = extractSkillSlug(rel) ?: continue
             val norm = normalizeSlug(fileSlug)
             val compact = normalizeCompact(fileSlug)
             if (norm.isEmpty()) continue
+            val slugWords = norm.split('-')
+                .filter { it.length >= 3 && it !in GENERIC_PKG_SEGMENTS }
+                .toSet()
 
             val score = when {
                 labelSlug.isNotEmpty() && (norm == labelSlug || compact == labelCompact) -> 100
                 pkgSlug.isNotEmpty() && norm == pkgSlug -> 95
                 norm in pkgSegments || compact in pkgSegments -> 80
                 norm in labelWords || compact in labelWords -> 70
+                slugWords.any { it in pkgSegments || it in labelWords } -> 60
                 else -> 0
             }
             if (score > 0 && (bestMatch == null || score > bestMatch.first)) {
@@ -247,6 +253,19 @@ class MemoryStore(rootDir: Path) {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         } catch (_: AtomicMoveNotSupportedException) {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private fun extractSkillSlug(rel: String): String? {
+        if (!rel.startsWith("skills/")) return null
+        val sub = rel.removePrefix("skills/")
+        return when {
+            sub.endsWith("/SKILL.md") -> {
+                val parent = sub.removeSuffix("/SKILL.md")
+                if ('/' in parent || parent.isBlank()) null else parent
+            }
+            sub.endsWith(".md") && '/' !in sub -> sub.removeSuffix(".md").takeIf { it.isNotBlank() }
+            else -> null
         }
     }
 
@@ -289,8 +308,9 @@ class MemoryStore(rootDir: Path) {
         if (valuesText.isNotEmpty() && valuesText.length <= INLINE_VALUES_LIMIT_CHARS) {
             sb.append("### /memory/values.md\n").append(valuesText).append("\n\n")
         }
-        val allMd = listFiles(includeScratch = false).filter { it.endsWith(".md") && it != "values.md" }
-        val skills = allMd.filter { it.startsWith("skills/") }
+        val allMd = listFiles(includeScratch = false)
+            .filter { it.endsWith(".md") && it != "values.md" && !it.startsWith("${HarnessProfile.HARNESS_DIR_NAME}/") }
+        val skills = allMd.filter { extractSkillSlug(it) != null }
         val notes = allMd.filter { !it.startsWith("skills/") }
         if (skills.isNotEmpty()) {
             sb.append("Saved app skills:\n")

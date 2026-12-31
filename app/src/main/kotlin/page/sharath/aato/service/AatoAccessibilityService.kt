@@ -2729,6 +2729,8 @@ class AatoAccessibilityService : AccessibilityService() {
                     (containerNode.performAction(action) || containerNode.performAction(fallbackAction))
                 ) {
                     feedbackCoords = quad
+                    // Let Android ScrollView/RecyclerView smooth-scroll animation start before `--snap` settle observes it
+                    runCatching { Thread.sleep(180L) }
                     val refNote = if (targetRef != null) " inside $targetRef" else ""
                     return@withOverlaySuspended "Scrolled $dir$refNote via accessibility fallback"
                 }
