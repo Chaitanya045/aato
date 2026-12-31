@@ -248,8 +248,11 @@ object PhoneCli {
                 "tap", "longpress" -> {
                     val isLong = sub == "longpress" || flags["long"] == "true"
                     val res = when {
-                        pos.size == 1 && pos[0].startsWith("@") ->
-                            SandboxExecutor.ExecResult(driver.tapRef(pos[0], isLong) + "\n")
+                        pos.size == 1 && pos[0].startsWith("@") -> {
+                            val out = driver.tapRef(pos[0], isLong)
+                            val failed = out.trimStart().startsWith("Error:", ignoreCase = true)
+                            SandboxExecutor.ExecResult(out + "\n", exitCode = if (failed) 1 else 0)
+                        }
                         pos.size >= 2 -> {
                             val x = pos[0].toDoubleOrNull()?.toInt()
                             val y = pos[1].toDoubleOrNull()?.toInt()
@@ -266,7 +269,9 @@ object PhoneCli {
                 "click" -> {
                     val ref = pos.firstOrNull()?.takeIf { it.startsWith("@") }
                         ?: return SandboxExecutor.ExecResult("", "Usage: phone click <@ref> [--snap]\n", 1)
-                    withOptionalSnap(SandboxExecutor.ExecResult(driver.clickRef(ref) + "\n"))
+                    val out = driver.clickRef(ref)
+                    val failed = out.trimStart().startsWith("Error:", ignoreCase = true)
+                    withOptionalSnap(SandboxExecutor.ExecResult(out + "\n", exitCode = if (failed) 1 else 0))
                 }
                 "tap_text" -> {
                     val query = pos.joinToString(" ").trim()

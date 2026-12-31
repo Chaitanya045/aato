@@ -1505,6 +1505,8 @@ class TortureActivity : Activity() {
             setBackgroundColor(Color.WHITE)
             setPadding(dp(20), dp(20), dp(20), dp(20))
             isClickable = true
+            contentDescription = "Confirm Order #442"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             filterTouchesWhenObscured = true
             setOnClickListener {
                 record("TARGET_CARD_CLICKED", "Confirm Order #442")
@@ -1517,10 +1519,14 @@ class TortureActivity : Activity() {
                 textSize = 18f
                 setTextColor(Color.parseColor("#111827"))
                 isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             },
         )
         targetCard.addView(
-            View(this).apply { isClickable = false },
+            View(this).apply {
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
         )
         targetCard.addView(
@@ -1529,6 +1535,7 @@ class TortureActivity : Activity() {
                 textSize = 14f
                 setTextColor(Color.parseColor("#4B5563"))
                 isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             },
         )
         stage.addView(

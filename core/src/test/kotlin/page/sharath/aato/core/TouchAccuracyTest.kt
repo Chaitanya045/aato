@@ -492,4 +492,40 @@ class TouchAccuracyTest {
         assertEquals("Expected 100% occlusion avoidance hit rate across all 20 scenarios", totalMeasured, avoidedHits)
         assertTrue("Expected findSafeTapPoint p95 latency < 2000us, got ${p95Us}us", p95Us < 2_000.0)
     }
+
+    @Test
+    fun phoneCliTapRefReturnsNonZeroExitCodeWhenRefVanishes() {
+        val state = SurfaceDriver.SurfaceState(
+            packageName = "com.example.shop",
+            activityName = "MainActivity",
+            appLabel = "Shop",
+            displayId = 0,
+            width = 1080,
+            height = 2400,
+            imeVisible = false,
+        )
+        val fakeDriver = object : SurfaceDriver {
+            override fun getState() = state
+            override fun snapshot(includeAll: Boolean) = SurfaceDriver.Snapshot(state, emptyList(), 1.0, 0)
+            override fun screenshot(maxWidth: Int, quality: Int) = SurfaceDriver.ScreenshotData("image/jpeg", "", 0, 0)
+            override fun tapRef(ref: String, longPress: Boolean) =
+                "Error: ref $ref \"Row #1\" is no longer on screen (run phone snap)"
+            override fun tapPoint(x: Int, y: Int, longPress: Boolean) = "Tapped"
+            override fun typeInto(ref: String, text: String, clear: Boolean, submit: Boolean) = "Typed"
+            override fun swipe(direction: String, distanceRatio: Float, durationMs: Long) = "Swiped"
+            override fun swipeCoords(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = "Swiped"
+            override fun pressKey(key: String) = "Pressed"
+            override fun openApp(nameOrPackage: String) = "Opened"
+            override fun openUrl(url: String) = "Opened"
+            override fun listApps(query: String?) = emptyList<SurfaceDriver.AppInfo>()
+            override fun waitFor(ms: Long?, text: String?, packageName: String?) = "Waited"
+            override fun queryData(source: String, args: List<String>) = SurfaceDriver.DataQueryResult("")
+        }
+        val tapRes = PhoneCli.dispatchPhone(fakeDriver, listOf("tap", "@e5"))
+        assertEquals(1, tapRes.exitCode)
+        assertTrue(tapRes.stdout.contains("is no longer on screen"))
+
+        val clickRes = PhoneCli.dispatchPhone(fakeDriver, listOf("click", "@e5"))
+        assertEquals(1, clickRes.exitCode)
+    }
 }
