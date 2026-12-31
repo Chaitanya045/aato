@@ -69,6 +69,26 @@ class AndroidSurfaceDriver(
     override fun screenshot(maxWidth: Int, quality: Int): SurfaceDriver.ScreenshotData =
         requireA11y().captureScreenshot(app.policy, File(context.filesDir, "memory/scratch"), maxWidth, quality) { cancelled }
 
+    override fun zoomScreenshot(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        maxWidth: Int,
+        quality: Int,
+    ): SurfaceDriver.ScreenshotData =
+        requireA11y().captureZoomScreenshot(
+            policy = app.policy,
+            scratchDir = File(context.filesDir, "memory/scratch"),
+            x1 = x1,
+            y1 = y1,
+            x2 = x2,
+            y2 = y2,
+            maxWidth = maxWidth,
+            quality = quality,
+            isCancelled = { cancelled },
+        )
+
     override fun tapRef(ref: String, longPress: Boolean): String {
         val approved = approvedForNextAction
         approvedForNextAction = false

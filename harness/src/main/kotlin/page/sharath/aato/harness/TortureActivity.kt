@@ -48,6 +48,7 @@ import java.io.File
  *  - `nested_hidden`: non-clickable text inside clickable card + `IMPORTANT_FOR_ACCESSIBILITY_NO` button
  *  - `webview_app`: real Android WebView with scrollable HTML transactions, search input, and button
  *  - `canvas_vision`: pure Canvas-drawn buttons with ZERO accessibility nodes (tests coordinate accuracy!)
+ *  - `micro_canvas_targets`: pure Canvas with 4 tiny adjacent 28dp colored icon buttons in bottom-right quadrant (tests `phone zoom` precision!)
  *  - `search_input`: search bar + IME submit
  */
 class TortureActivity : Activity() {
@@ -161,6 +162,7 @@ class TortureActivity : Activity() {
             "nested_hidden" -> buildNestedHiddenScreen()
             "webview_app" -> buildWebViewScreen()
             "canvas_vision" -> buildCanvasVisionScreen()
+            "micro_canvas_targets" -> buildMicroCanvasTargetsScreen()
             "search_input" -> buildSearchInputScreen()
             "a11y_scroll_fallback" -> buildA11yScrollFallbackScreen()
             "header_feed_scroll" -> buildHeaderFeedScrollScreen()
@@ -172,6 +174,9 @@ class TortureActivity : Activity() {
             "cold_splash_load" -> buildColdSplashLoadScreen()
             "async_tap_loader" -> buildAsyncTapLoaderScreen()
             "live_ticker_and_deep_tree" -> buildLiveTickerAndDeepTreeScreen()
+            "occluded_center_button" -> buildOccludedCenterButtonScreen()
+            "shifted_list_ref" -> buildShiftedListRefScreen()
+            "dense_icon_toolbar" -> buildDenseIconToolbarScreen()
             else -> buildBankObscuredScreen()
         }
 
@@ -1472,5 +1477,419 @@ class TortureActivity : Activity() {
         scroll.addView(list)
         outer.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return outer
+    }
+
+    /**
+     * Touch Accuracy Case A: Large clickable order card ("Confirm Order #442") whose dead-center
+     * pixel is covered by a smaller clickable overlapping FAB/badge ("Cancel").
+     * Records TARGET_CARD_CLICKED vs OCCLUDER_WRONG_CLICK.
+     */
+    private fun buildOccludedCenterButtonScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        outer.addView(
+            TextView(this).apply {
+                text = "Checkout Confirmation"
+                textSize = 20f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(0, 0, 0, dp(16))
+            },
+        )
+
+        val stage = FrameLayout(this)
+
+        val targetCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            isClickable = true
+            contentDescription = "Confirm Order #442"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                record("TARGET_CARD_CLICKED", "Confirm Order #442")
+                setBackgroundColor(Color.parseColor("#D1FAE5"))
+            }
+        }
+        targetCard.addView(
+            TextView(this).apply {
+                text = "Confirm Order #442"
+                textSize = 18f
+                setTextColor(Color.parseColor("#111827"))
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+        )
+        targetCard.addView(
+            View(this).apply {
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        targetCard.addView(
+            TextView(this).apply {
+                text = "Express Courier · Total $42.00"
+                textSize = 14f
+                setTextColor(Color.parseColor("#4B5563"))
+                isClickable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            },
+        )
+        stage.addView(
+            targetCard,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+        )
+
+        // Overlapping smaller clickable FAB/badge positioned squarely over the card's dead-center pixel.
+        val occluderFab = Button(this).apply {
+            text = "Cancel"
+            contentDescription = "Promo"
+            setBackgroundColor(Color.parseColor("#DC2626"))
+            setTextColor(Color.WHITE)
+            elevation = dp(8).toFloat()
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                record("OCCLUDER_WRONG_CLICK", "Cancel")
+                text = "Wrong Click!"
+            }
+        }
+        stage.addView(
+            occluderFab,
+            FrameLayout.LayoutParams(dp(120), dp(56)).apply {
+                gravity = Gravity.CENTER
+            },
+        )
+
+        outer.addView(
+            stage,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+        )
+        return outer
+    }
+
+    /**
+     * Touch Accuracy Case B: Recycled/rebound list where tapping "Shift List" (or a 1500ms timer)
+     * inserts new rows at the top in-place so Row 1 shifts down while a new row takes its exact
+     * old View slot and bounds. Records RIGHT_ITEM_CLICKED vs WRONG_SHIFTED_ITEM_CLICKED.
+     */
+    private fun buildShiftedListRefScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+
+        val items = mutableListOf(
+            "target_row_1" to "Row #1 · Approve Invoice #901",
+            "row_2" to "Row #2 · Weekly Digest",
+            "row_3" to "Row #3 · Team Standup",
+            "row_4" to "Row #4 · System Notice",
+            "row_5" to "Row #5 · Archive Log",
+        )
+        var shifted = false
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Fixed ViewHolder-like pool so shifting rebinds slot 0 in-place (simulating RecyclerView reuse).
+        val slots = ArrayList<TextView>(8)
+        for (slotIdx in 0 until 8) {
+            val rowView = TextView(this).apply {
+                textSize = 16f
+                setTextColor(Color.parseColor("#111827"))
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+                isClickable = true
+                filterTouchesWhenObscured = true
+            }
+            slots.add(rowView)
+            listCol.addView(
+                rowView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                },
+            )
+        }
+
+        fun bindSlots() {
+            for (i in slots.indices) {
+                val tv = slots[i]
+                if (i < items.size) {
+                    val (itemId, itemLabel) = items[i]
+                    tv.visibility = View.VISIBLE
+                    tv.text = itemLabel
+                    tv.setBackgroundColor(if (itemId.startsWith("promo_")) Color.parseColor("#FEF3C7") else Color.WHITE)
+                    tv.setOnClickListener {
+                        if (itemId == "target_row_1") {
+                            record("RIGHT_ITEM_CLICKED", itemLabel)
+                            tv.setBackgroundColor(Color.parseColor("#D1FAE5"))
+                        } else {
+                            record("WRONG_SHIFTED_ITEM_CLICKED", itemLabel)
+                            tv.setBackgroundColor(Color.parseColor("#FEE2E2"))
+                        }
+                    }
+                } else {
+                    tv.visibility = View.GONE
+                    tv.text = ""
+                    tv.setOnClickListener(null)
+                }
+            }
+        }
+
+        fun triggerShift(source: String) {
+            if (shifted) return
+            shifted = true
+            items.add(0, "promo_new_2" to "New Alert #B · Flash Sale")
+            items.add(0, "promo_new_1" to "New Alert #A · Dismiss Ad")
+            bindSlots()
+            record("LIST_SHIFTED", source)
+        }
+
+        val shiftBtn = Button(this).apply {
+            text = "Shift List"
+            setBackgroundColor(Color.parseColor("#111827"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { triggerShift("button") }
+        }
+        val removeTargetBtn = Button(this).apply {
+            text = "Remove Row #1"
+            setBackgroundColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                items.removeAll { it.first == "target_row_1" }
+                bindSlots()
+                record("TARGET_ROW_REMOVED", "target_row_1")
+            }
+        }
+        controlsRow.addView(shiftBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
+        controlsRow.addView(removeTargetBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        outer.addView(
+            controlsRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            },
+        )
+
+        bindSlots()
+        outer.addView(listCol, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        postTracked(1_500L) {
+            if (currentMode == "shifted_list_ref") {
+                triggerShift("timer_1500ms")
+            }
+        }
+        return outer
+    }
+
+    /**
+     * Dense 60-button toolbar + 7x6 calendar grid + compact filter chips all visible on one screen.
+     * Exercises multi-corner Set-of-Mark `@eN` badge placement and the raised 80-badge cap.
+     */
+    private fun buildDenseIconToolbarScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        fun makeDenseButton(id: String, label: String, bgHex: String, textHex: String): Button {
+            return Button(this).apply {
+                text = label
+                contentDescription = id
+                textSize = 10f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, 0)
+                setTextColor(Color.parseColor(textHex))
+                setBackgroundColor(Color.parseColor(bgHex))
+                setOnClickListener {
+                    record("DENSE_BTN_CLICKED", id)
+                    setBackgroundColor(Color.parseColor("#10B981"))
+                    setTextColor(Color.WHITE)
+                }
+            }
+        }
+
+        // Section 1: 10 compact icon toolbar buttons packed side-by-side (tb_01..tb_10)
+        outer.addView(TextView(this).apply {
+            text = "Dense Toolbar (10)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        val toolbarRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in 1..10) {
+            val id = "tb_${i.toString().padStart(2, '0')}"
+            val btn = makeDenseButton(id, "T$i", "#1F2937", "#F9FAFB")
+            toolbarRow.addView(
+                btn,
+                LinearLayout.LayoutParams(dp(28), dp(38)).apply { rightMargin = dp(1) },
+            )
+        }
+        outer.addView(
+            toolbarRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            },
+        )
+
+        // Section 2: Tight 7x6 calendar grid (42 cells: cal_01..cal_42)
+        outer.addView(TextView(this).apply {
+            text = "Compact Calendar Grid (7x6 = 42)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        for (row in 0 until 6) {
+            val rowView = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (col in 0 until 7) {
+                val num = row * 7 + col + 1
+                val id = "cal_${num.toString().padStart(2, '0')}"
+                val bg = if ((row + col) % 2 == 0) "#FFFFFF" else "#E5E7EB"
+                val btn = makeDenseButton(id, num.toString(), bg, "#111827")
+                rowView.addView(
+                    btn,
+                    LinearLayout.LayoutParams(dp(28), dp(38)).apply {
+                        rightMargin = dp(1)
+                        bottomMargin = dp(1)
+                    },
+                )
+            }
+            outer.addView(
+                rowView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        // Section 3: 8 compact filter chips (chip_01..chip_08) -> total 10 + 42 + 8 = 60 controls
+        outer.addView(TextView(this).apply {
+            text = "Compact Filter Chips (8)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in 1..8) {
+            val id = "chip_${i.toString().padStart(2, '0')}"
+            val btn = makeDenseButton(id, "C$i", "#DBEAFE", "#1E3A8A")
+            chipRow.addView(
+                btn,
+                LinearLayout.LayoutParams(dp(34), dp(38)).apply { rightMargin = dp(1) },
+            )
+        }
+        outer.addView(
+            chipRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        return outer
+    }
+
+    /**
+     * Issue #3 torture screen: pure Canvas with 4 tiny adjacent 28dp colored icon buttons in the
+     * bottom-right quadrant and ZERO accessibility nodes. Tests `phone zoom` + sparse-screen
+     * auto-vision hint accuracy on micro controls that blur on default 540px screenshots.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildMicroCanvasTargetsScreen(): View {
+        data class MicroTarget(
+            val id: String,
+            val symbol: String,
+            val color: Int,
+            val rect: RectF = RectF(),
+        )
+        val targets = listOf(
+            MicroTarget("RED_CLOSE", "✕", Color.parseColor("#EF4444")),
+            MicroTarget("AMBER_STAR", "★", Color.parseColor("#F59E0B")),
+            MicroTarget("GREEN_CHECK", "✓", Color.parseColor("#10B981")),
+            MicroTarget("BLUE_SHARE", "↗", Color.parseColor("#3B82F6")),
+        )
+        return object : View(this) {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                color = Color.WHITE
+                strokeWidth = dp(2).toFloat()
+            }
+            private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textAlign = Paint.Align.CENTER
+                textSize = dp(15).toFloat()
+            }
+            private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#E2E8F0")
+                textSize = dp(16).toFloat()
+            }
+            private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#94A3B8")
+                textSize = dp(13).toFloat()
+            }
+            private var lastHitId: String? = null
+
+            init {
+                filterTouchesWhenObscured = true
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                canvas.drawColor(Color.parseColor("#0F172A"))
+                canvas.drawText("Micro Canvas Targets (4 × 28dp)", dp(20).toFloat(), dp(44).toFloat(), titlePaint)
+                canvas.drawText(
+                    lastHitId?.let { "Last hit: $it" } ?: "4 adjacent 28dp icons in bottom-right quadrant",
+                    dp(20).toFloat(),
+                    dp(68).toFloat(),
+                    subPaint,
+                )
+
+                val btnSize = dp(28).toFloat()
+                val gap = dp(4).toFloat()
+                val totalW = btnSize * targets.size + gap * (targets.size - 1)
+                val startX = (width - dp(20) - totalW).coerceAtLeast(width * 0.52f)
+                val startY = (height * 0.80f).coerceAtMost(height - btnSize - dp(36))
+                val radius = dp(6).toFloat()
+
+                targets.forEachIndexed { idx, t ->
+                    val left = startX + idx * (btnSize + gap)
+                    t.rect.set(left, startY, left + btnSize, startY + btnSize)
+                    fillPaint.color = t.color
+                    canvas.drawRoundRect(t.rect, radius, radius, fillPaint)
+                    if (lastHitId == t.id) {
+                        canvas.drawRoundRect(t.rect, radius, radius, strokePaint)
+                    }
+                    val baseline = t.rect.centerY() - (iconPaint.descent() + iconPaint.ascent()) / 2f
+                    canvas.drawText(t.symbol, t.rect.centerX(), baseline, iconPaint)
+                }
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    val flags = event.flags and (MotionEvent.FLAG_WINDOW_IS_OBSCURED or MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)
+                    if (flags != 0) {
+                        record("OBSCURED_TOUCH_BLOCKED", "Micro canvas dropped obscured touch", flags)
+                        return false
+                    }
+                    val hitTarget = targets.firstOrNull { it.rect.contains(event.x, event.y) }
+                    if (hitTarget != null) {
+                        lastHitId = hitTarget.id
+                        invalidate()
+                        record("MICRO_TARGET_HIT", "${hitTarget.id} x=${event.x.toInt()},y=${event.y.toInt()}")
+                    } else {
+                        record("MICRO_TARGET_MISS", "x=${event.x.toInt()},y=${event.y.toInt()}")
+                    }
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }
     }
 }

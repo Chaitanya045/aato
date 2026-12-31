@@ -28,7 +28,7 @@ object PhoneCli {
         if (args.isEmpty()) {
             return SandboxExecutor.ExecResult(
                 stdout = "",
-                stderr = "Usage: phone <state|snap|find|screenshot|tap|longpress|click|tap_text|type|swipe|scroll|scroll_to|key|open|openurl|intent|settings|clipboard|notif_reply|apps|wait>\n",
+                stderr = "Usage: phone <state|snap|find|screenshot|zoom|tap|longpress|click|tap_text|type|swipe|scroll|scroll_to|key|open|openurl|intent|settings|clipboard|notif_reply|apps|wait>\n",
                 exitCode = 1,
             )
         }
@@ -99,7 +99,7 @@ object PhoneCli {
             if (!skipSettle) {
                 driver.waitForUiSettle(actionKind = sub, beforeDigest = preActionDigest)
             }
-            val snapText = driver.snapshot(includeAll = false).toCompactText()
+            val snapText = formatSnapshotOutput(driver.snapshot(includeAll = false))
             val merged = buildString {
                 val base = res.stdout.trimEnd()
                 if (base.isNotEmpty()) {
@@ -127,7 +127,7 @@ object PhoneCli {
                 }
                 "snap" -> {
                     val snap = driver.snapshot(includeAll = flags["all"] == "true")
-                    SandboxExecutor.ExecResult(snap.toCompactText() + "\n")
+                    SandboxExecutor.ExecResult(formatSnapshotOutput(snap) + "\n")
                 }
                 "find" -> {
                     val query = pos.joinToString(" ").trim()
@@ -192,11 +192,67 @@ object PhoneCli {
                         )
                     }
                 }
+                "zoom" -> {
+                    val rawX1 = pos.getOrNull(0)?.toDoubleOrNull()?.toInt()
+                    val rawY1 = pos.getOrNull(1)?.toDoubleOrNull()?.toInt()
+                    val rawX2 = pos.getOrNull(2)?.toDoubleOrNull()?.toInt()
+                    val rawY2 = pos.getOrNull(3)?.toDoubleOrNull()?.toInt()
+                    if (rawX1 == null || rawY1 == null || rawX2 == null || rawY2 == null) {
+                        SandboxExecutor.ExecResult("", "Usage: phone zoom <x1> <y1> <x2> <y2> [--width 720] [--quality 82]\n", 1)
+                    } else {
+                        val maxW = (flags["width"]?.toIntOrNull() ?: 720).coerceIn(120, 1440)
+                        val q = (flags["quality"]?.toIntOrNull() ?: 82).coerceIn(30, 100)
+                        val st = runCatching { driver.getState() }.getOrNull()
+                        val r = AutoVisionHeuristics.computeZoomRegion(
+                            x1 = rawX1,
+                            y1 = rawY1,
+                            x2 = rawX2,
+                            y2 = rawY2,
+                            origWidth = st?.width ?: 1000,
+                            origHeight = st?.height ?: 1000,
+                        )
+                        val shot = driver.zoomScreenshot(r.x1, r.y1, r.x2, r.y2, maxW, q)
+                        if (!shot.error.isNullOrBlank()) {
+                            SandboxExecutor.ExecResult(
+                                stdout = "",
+                                stderr = "Zoom screenshot unavailable: ${shot.error}. Wait briefly and retry `phone zoom`, or use `phone screenshot`.\n",
+                                exitCode = 1,
+                                screenshot = null,
+                            )
+                        } else if (shot.isFlagSecureBlack) {
+                            SandboxExecutor.ExecResult(
+                                stdout = "[FLAG_SECURE] ${shot.notice ?: "Screen pixels are hidden by the app's security policy. Rely on `phone snap`, `data` connectors, or call `ask` to hand control to the user."}\n",
+                                screenshot = null,
+                            )
+                        } else {
+                            val loc = shot.savedPath?.let { ", saved to $it" } ?: ""
+                            val legend = shot.snapshotText?.takeIf { it.isNotBlank() }
+                                ?: runCatching {
+                                    AutoVisionHeuristics.formatZoomLegend(driver.snapshot(includeAll = false), r)
+                                }.getOrNull()
+                            val body = buildString {
+                                append("Zoomed region (${r.x1},${r.y1})..(${r.x2},${r.y2}) in full-screen 0..1000 coordinates (${shot.width}x${shot.height}$loc). Tap coordinates directly using the global 0..1000 axes shown on the borders.\n")
+                                if (!legend.isNullOrBlank()) {
+                                    append('\n')
+                                    append(legend)
+                                    append('\n')
+                                }
+                            }
+                            SandboxExecutor.ExecResult(
+                                stdout = body,
+                                screenshot = shot,
+                            )
+                        }
+                    }
+                }
                 "tap", "longpress" -> {
                     val isLong = sub == "longpress" || flags["long"] == "true"
                     val res = when {
-                        pos.size == 1 && pos[0].startsWith("@") ->
-                            SandboxExecutor.ExecResult(driver.tapRef(pos[0], isLong) + "\n")
+                        pos.size == 1 && pos[0].startsWith("@") -> {
+                            val out = driver.tapRef(pos[0], isLong)
+                            val failed = out.trimStart().startsWith("Error:", ignoreCase = true)
+                            SandboxExecutor.ExecResult(out + "\n", exitCode = if (failed) 1 else 0)
+                        }
                         pos.size >= 2 -> {
                             val x = pos[0].toDoubleOrNull()?.toInt()
                             val y = pos[1].toDoubleOrNull()?.toInt()
@@ -213,7 +269,9 @@ object PhoneCli {
                 "click" -> {
                     val ref = pos.firstOrNull()?.takeIf { it.startsWith("@") }
                         ?: return SandboxExecutor.ExecResult("", "Usage: phone click <@ref> [--snap]\n", 1)
-                    withOptionalSnap(SandboxExecutor.ExecResult(driver.clickRef(ref) + "\n"))
+                    val out = driver.clickRef(ref)
+                    val failed = out.trimStart().startsWith("Error:", ignoreCase = true)
+                    withOptionalSnap(SandboxExecutor.ExecResult(out + "\n", exitCode = if (failed) 1 else 0))
                 }
                 "tap_text" -> {
                     val query = pos.joinToString(" ").trim()
@@ -403,6 +461,16 @@ object PhoneCli {
             }
         } catch (t: Throwable) {
             SandboxExecutor.ExecResult("", "phone error: ${t.message ?: t.javaClass.simpleName}\n", 1)
+        }
+    }
+
+    private fun formatSnapshotOutput(snap: SurfaceDriver.Snapshot): String {
+        val base = snap.toCompactText()
+        val assessment = AutoVisionHeuristics.assessSnapshotVisionNeed(snap)
+        return if (assessment.recommendVision) {
+            "$base\n[Vision hint: ${assessment.reason} — run phone screenshot or phone zoom x1 y1 x2 y2]"
+        } else {
+            base
         }
     }
 
