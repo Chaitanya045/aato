@@ -172,6 +172,8 @@ class TortureActivity : Activity() {
             "cold_splash_load" -> buildColdSplashLoadScreen()
             "async_tap_loader" -> buildAsyncTapLoaderScreen()
             "live_ticker_and_deep_tree" -> buildLiveTickerAndDeepTreeScreen()
+            "occluded_center_button" -> buildOccludedCenterButtonScreen()
+            "shifted_list_ref" -> buildShiftedListRefScreen()
             else -> buildBankObscuredScreen()
         }
 
@@ -1471,6 +1473,207 @@ class TortureActivity : Activity() {
         }
         scroll.addView(list)
         outer.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return outer
+    }
+
+    /**
+     * Touch Accuracy Case A: Large clickable order card ("Confirm Order #442") whose dead-center
+     * pixel is covered by a smaller clickable overlapping FAB/badge ("Cancel").
+     * Records TARGET_CARD_CLICKED vs OCCLUDER_WRONG_CLICK.
+     */
+    private fun buildOccludedCenterButtonScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        outer.addView(
+            TextView(this).apply {
+                text = "Checkout Confirmation"
+                textSize = 20f
+                setTextColor(Color.parseColor("#111827"))
+                setPadding(0, 0, 0, dp(16))
+            },
+        )
+
+        val stage = FrameLayout(this)
+
+        val targetCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            isClickable = true
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                record("TARGET_CARD_CLICKED", "Confirm Order #442")
+                setBackgroundColor(Color.parseColor("#D1FAE5"))
+            }
+        }
+        targetCard.addView(
+            TextView(this).apply {
+                text = "Confirm Order #442"
+                textSize = 18f
+                setTextColor(Color.parseColor("#111827"))
+                isClickable = false
+            },
+        )
+        targetCard.addView(
+            View(this).apply { isClickable = false },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+        targetCard.addView(
+            TextView(this).apply {
+                text = "Express Courier · Total $42.00"
+                textSize = 14f
+                setTextColor(Color.parseColor("#4B5563"))
+                isClickable = false
+            },
+        )
+        stage.addView(
+            targetCard,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+        )
+
+        // Overlapping smaller clickable FAB/badge positioned squarely over the card's dead-center pixel.
+        val occluderFab = Button(this).apply {
+            text = "Cancel"
+            contentDescription = "Promo"
+            setBackgroundColor(Color.parseColor("#DC2626"))
+            setTextColor(Color.WHITE)
+            elevation = dp(8).toFloat()
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                record("OCCLUDER_WRONG_CLICK", "Cancel")
+                text = "Wrong Click!"
+            }
+        }
+        stage.addView(
+            occluderFab,
+            FrameLayout.LayoutParams(dp(120), dp(56)).apply {
+                gravity = Gravity.CENTER
+            },
+        )
+
+        outer.addView(
+            stage,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+        )
+        return outer
+    }
+
+    /**
+     * Touch Accuracy Case B: Recycled/rebound list where tapping "Shift List" (or a 1500ms timer)
+     * inserts new rows at the top in-place so Row 1 shifts down while a new row takes its exact
+     * old View slot and bounds. Records RIGHT_ITEM_CLICKED vs WRONG_SHIFTED_ITEM_CLICKED.
+     */
+    private fun buildShiftedListRefScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+
+        val items = mutableListOf(
+            "target_row_1" to "Row #1 · Approve Invoice #901",
+            "row_2" to "Row #2 · Weekly Digest",
+            "row_3" to "Row #3 · Team Standup",
+            "row_4" to "Row #4 · System Notice",
+            "row_5" to "Row #5 · Archive Log",
+        )
+        var shifted = false
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val listCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Fixed ViewHolder-like pool so shifting rebinds slot 0 in-place (simulating RecyclerView reuse).
+        val slots = ArrayList<TextView>(8)
+        for (slotIdx in 0 until 8) {
+            val rowView = TextView(this).apply {
+                textSize = 16f
+                setTextColor(Color.parseColor("#111827"))
+                setBackgroundColor(Color.WHITE)
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+                isClickable = true
+                filterTouchesWhenObscured = true
+            }
+            slots.add(rowView)
+            listCol.addView(
+                rowView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                },
+            )
+        }
+
+        fun bindSlots() {
+            for (i in slots.indices) {
+                val tv = slots[i]
+                if (i < items.size) {
+                    val (itemId, itemLabel) = items[i]
+                    tv.visibility = View.VISIBLE
+                    tv.text = itemLabel
+                    tv.setBackgroundColor(if (itemId.startsWith("promo_")) Color.parseColor("#FEF3C7") else Color.WHITE)
+                    tv.setOnClickListener {
+                        if (itemId == "target_row_1") {
+                            record("RIGHT_ITEM_CLICKED", itemLabel)
+                            tv.setBackgroundColor(Color.parseColor("#D1FAE5"))
+                        } else {
+                            record("WRONG_SHIFTED_ITEM_CLICKED", itemLabel)
+                            tv.setBackgroundColor(Color.parseColor("#FEE2E2"))
+                        }
+                    }
+                } else {
+                    tv.visibility = View.GONE
+                    tv.text = ""
+                    tv.setOnClickListener(null)
+                }
+            }
+        }
+
+        fun triggerShift(source: String) {
+            if (shifted) return
+            shifted = true
+            items.add(0, "promo_new_2" to "New Alert #B · Flash Sale")
+            items.add(0, "promo_new_1" to "New Alert #A · Dismiss Ad")
+            bindSlots()
+            record("LIST_SHIFTED", source)
+        }
+
+        val shiftBtn = Button(this).apply {
+            text = "Shift List"
+            setBackgroundColor(Color.parseColor("#111827"))
+            setTextColor(Color.WHITE)
+            setOnClickListener { triggerShift("button") }
+        }
+        val removeTargetBtn = Button(this).apply {
+            text = "Remove Row #1"
+            setBackgroundColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                items.removeAll { it.first == "target_row_1" }
+                bindSlots()
+                record("TARGET_ROW_REMOVED", "target_row_1")
+            }
+        }
+        controlsRow.addView(shiftBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
+        controlsRow.addView(removeTargetBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        outer.addView(
+            controlsRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            },
+        )
+
+        bindSlots()
+        outer.addView(listCol, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        postTracked(1_500L) {
+            if (currentMode == "shifted_list_ref") {
+                triggerShift("timer_1500ms")
+            }
+        }
         return outer
     }
 }

@@ -1986,36 +1986,69 @@ class AatoAccessibilityService : AccessibilityService() {
         policy.checkActionAllowed(pkg, label, approved)?.let { return "BLOCKED: $it" }
 
         val (sw, sh) = screenSize()
-        var targetBounds = bounds
         val cachedNode = refNodes[ref]
+        val meta = refMeta[ref]
+        var cachedNodeVisible = false
+        var cachedNodeBounds: SurfaceDriver.Bounds? = null
+        var cachedLiveText = ""
+        var cachedLiveDesc = ""
+        var cachedWindowLayer = -1
+
         if (cachedNode != null && cachedNode.refresh() && cachedNode.isVisibleToUser) {
+            cachedNodeVisible = true
             val liveRect = Rect()
             cachedNode.getBoundsInScreen(liveRect)
-            val clipped = Rect(liveRect)
-            if (clipped.intersect(Rect(0, 0, sw, sh)) && clipped.width() >= 4 && clipped.height() >= 4) {
-                targetBounds = SurfaceDriver.Bounds(clipped.left, clipped.top, clipped.right, clipped.bottom)
-            }
-        } else {
-            val meta = refMeta[ref]
-            if (meta != null) {
-                val liveEls = runCatching { peekLiveElementsForSnap(policy) }.getOrDefault(emptyList())
-                val recovered = LiveTargetResolver.resolveDriftedRef(
-                    expectedUid = meta.first,
-                    expectedViewId = meta.second,
-                    expectedLabel = label,
-                    liveElements = liveEls,
-                    screenWidth = sw,
-                    screenHeight = sh,
-                    expectedBounds = bounds,
-                )
-                if (recovered != null) {
-                    targetBounds = recovered.element.bounds
-                    Log.i("AatoTargetSnap", "ref=$ref recovered=${recovered.strategy} label=\"$label\" px=(${recovered.pixelCenterX},${recovered.pixelCenterY})")
-                }
-            }
+            cachedNodeBounds = SurfaceDriver.Bounds(liveRect.left, liveRect.top, liveRect.right, liveRect.bottom)
+            cachedWindowLayer = runCatching { cachedNode.window?.layer }.getOrNull() ?: -1
+            val (liveT, liveD) = extractLiveNodeLabels(cachedNode, label, policy)
+            cachedLiveText = liveT
+            cachedLiveDesc = liveD
         }
-        val cx = targetBounds.centerX.toFloat().coerceIn(2f, (sw - 2).toFloat())
-        val cy = targetBounds.centerY.toFloat().coerceIn(2f, (sh - 2).toFloat())
+
+        val liveEls = runCatching { peekLiveElementsForSnap(policy) }.getOrDefault(emptyList())
+        val resolution = LiveTargetResolver.resolveTapRef(
+            ref = ref,
+            expectedLabel = label,
+            expectedUid = meta?.first.orEmpty(),
+            expectedViewId = meta?.second.orEmpty(),
+            expectedBounds = bounds,
+            hasCachedNode = cachedNode != null,
+            cachedNodeVisible = cachedNodeVisible,
+            cachedNodeBounds = cachedNodeBounds,
+            cachedNodeLiveText = cachedLiveText,
+            cachedNodeLiveContentDesc = cachedLiveDesc,
+            cachedNodeWindowLayer = cachedWindowLayer,
+            liveElements = liveEls,
+            screenWidth = sw,
+            screenHeight = sh,
+        )
+
+        val resolved = when (resolution) {
+            is LiveTargetResolver.TapRefResolution.Missing -> {
+                Log.w(
+                    "AatoTargetSnap",
+                    "ref=$ref fail_closed label=\"$label\" cachedVisible=$cachedNodeVisible liveText=\"$cachedLiveText\"",
+                )
+                return resolution.reason
+            }
+            is LiveTargetResolver.TapRefResolution.Resolved -> resolution
+        }
+
+        if (resolved.recoveredStrategy != null) {
+            Log.i(
+                "AatoTargetSnap",
+                "ref=$ref recovered=${resolved.recoveredStrategy} label=\"$label\" px=(${resolved.pixelX},${resolved.pixelY})",
+            )
+        }
+        if (resolved.safeTapPoint.occludedCenter) {
+            Log.i(
+                "AatoTargetSnap",
+                "ref=$ref occluded_center avoided=${resolved.safeTapPoint.avoidedCount} center=(${resolved.bounds.centerX},${resolved.bounds.centerY}) safe=(${resolved.pixelX},${resolved.pixelY})",
+            )
+        }
+
+        val cx = resolved.pixelX.toFloat().coerceIn(2f, (sw - 2).toFloat())
+        val cy = resolved.pixelY.toFloat().coerceIn(2f, (sh - 2).toFloat())
 
         var tappedOk = false
         val result = overlay.withOverlaySuspended(
@@ -2029,8 +2062,8 @@ class AatoAccessibilityService : AccessibilityService() {
                 tappedOk = true
                 return@withOverlaySuspended "Tapped $ref \"$label\" at (${cx.toInt()},${cy.toInt()})"
             }
-            if (!longPress) {
-                val clicked = performClickableAncestorAction(refNodes[ref])
+            if (!longPress && resolved.usedCachedNode) {
+                val clicked = performClickableAncestorAction(cachedNode)
                 if (clicked) {
                     tappedOk = true
                     return@withOverlaySuspended "Clicked $ref \"$label\" via accessibility action"
@@ -2042,6 +2075,76 @@ class AatoAccessibilityService : AccessibilityService() {
             overlay.showTapFeedback(cx, cy, longPress)
         }
         return result
+    }
+
+    /**
+     * Reads live redacted text & contentDescription from a refreshed [AccessibilityNodeInfo],
+     * mirroring [ScreenTreePruner]'s DFS non-interactive descendant collapse for clickable cards.
+     */
+    private fun extractLiveNodeLabels(
+        node: AccessibilityNodeInfo,
+        expectedLabel: String,
+        policy: PolicyGuard,
+    ): Pair<String, String> {
+        val rawText = node.text?.toString()?.trim().orEmpty().ifEmpty { node.hintText?.toString()?.trim().orEmpty() }
+        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        val ownText = policy.redactSensitiveText(rawText)
+        val ownDesc = policy.redactSensitiveText(rawDesc)
+
+        if (LiveTargetResolver.isNodeLabelStillValid(expectedLabel, ownText, ownDesc) ||
+            node.childCount <= 0 ||
+            node.isEditable ||
+            node.isScrollable
+        ) {
+            return ownText to ownDesc
+        }
+
+        val mergedParts = ArrayList<String>(5)
+        val seenLower = HashSet<String>(8)
+        fun addUnique(raw: String) {
+            val cleaned = policy.redactSensitiveText(raw.trim()).replace('\n', ' ').trim()
+            if (cleaned.isEmpty()) return
+            val lower = cleaned.lowercase(java.util.Locale.ROOT)
+            if (seenLower.any { it == lower || (lower.length >= 4 && it.contains(lower)) }) return
+            if (mergedParts.size < 5) {
+                mergedParts.add(cleaned)
+                seenLower.add(lower)
+            }
+        }
+        addUnique(ownText)
+        addUnique(ownDesc)
+
+        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        val visited = HashSet<AccessibilityNodeInfo>()
+        visited.add(node)
+        for (i in node.childCount - 1 downTo 0) {
+            node.getChild(i)?.let { stack.addLast(it to 1) }
+        }
+        var steps = 0
+        while (stack.isNotEmpty() && steps < 40 && mergedParts.size < 5) {
+            val (child, depth) = stack.removeLast()
+            if (!visited.add(child)) continue
+            steps++
+            if (!child.isVisibleToUser) continue
+            val childInteractive = child.isClickable ||
+                child.isEditable ||
+                child.isCheckable ||
+                child.isScrollable ||
+                child.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            if (childInteractive) continue
+            val cText = child.text?.toString()?.trim().orEmpty().ifEmpty { child.hintText?.toString()?.trim().orEmpty() }
+            val cDesc = child.contentDescription?.toString()?.trim().orEmpty()
+            if (cText.isNotEmpty() || cDesc.isNotEmpty()) {
+                addUnique(cText.ifEmpty { cDesc })
+            }
+            if (depth < 6) {
+                for (i in child.childCount - 1 downTo 0) {
+                    child.getChild(i)?.let { stack.addLast(it to depth + 1) }
+                }
+            }
+        }
+        val mergedText = mergedParts.joinToString(" · ").take(140)
+        return mergedText.ifEmpty { ownText } to ownDesc
     }
 
     fun clickRef(
