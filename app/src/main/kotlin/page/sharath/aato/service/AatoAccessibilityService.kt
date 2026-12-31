@@ -44,6 +44,7 @@ import page.sharath.aato.core.OverlayInputHoldGate
 import page.sharath.aato.core.PolicyGuard
 import page.sharath.aato.core.ScreenTreePruner
 import page.sharath.aato.core.ScrollHelper
+import page.sharath.aato.core.SetOfMarkLayout
 import page.sharath.aato.core.StructuralUiSettle
 import page.sharath.aato.core.SurfaceDriver
 import page.sharath.aato.core.TextInputHelper
@@ -3131,8 +3132,6 @@ class AatoAccessibilityService : AccessibilityService() {
     /** Draws crisp Set-of-Mark `@eN` pills on interactive elements so vision models never guess pixel coords. */
     private fun drawSetOfMark(bmp: Bitmap, origW: Int, origH: Int, elements: List<SurfaceDriver.ElementInfo>) {
         val canvas = Canvas(bmp)
-        val sx = bmp.width.toFloat() / origW.toFloat()
-        val sy = bmp.height.toFloat() / origH.toFloat()
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f
@@ -3148,28 +3147,26 @@ class AatoAccessibilityService : AccessibilityService() {
             typeface = Typeface.MONOSPACE
             isFakeBoldText = true
         }
-        val placedTags = mutableListOf<RectF>()
-        var drawn = 0
-        for (e in elements) {
-            if (!e.clickable && !e.editable && !e.checkable) continue
-            val l = (e.bounds.left * sx).coerceIn(1f, bmp.width - 2f)
-            val t = (e.bounds.top * sy).coerceIn(1f, bmp.height - 2f)
-            val r = (e.bounds.right * sx).coerceIn(l + 4f, bmp.width - 1f)
-            val b = (e.bounds.bottom * sy).coerceIn(t + 4f, bmp.height - 1f)
-            if ((r - l) > bmp.width * 0.96f && (b - t) > bmp.height * 0.78f) continue
-
-            val tag = e.ref
-            val tw = textPaint.measureText(tag)
-            val th = textPaint.textSize
-            val tagRect = RectF(l, t, (l + tw + 8f).coerceAtMost(bmp.width - 1f), (t + th + 6f).coerceAtMost(bmp.height - 1f))
-            if (placedTags.any { RectF.intersects(it, tagRect) }) continue
-            placedTags.add(tagRect)
-
-            canvas.drawRoundRect(RectF(l, t, r, b), 4f, 4f, boxPaint)
-            canvas.drawRoundRect(tagRect, 4f, 4f, pillPaint)
-            canvas.drawText(tag, tagRect.left + 4f, tagRect.bottom - 4f, textPaint)
-            drawn++
-            if (drawn >= 45) break
+        val charWidthPx = maxOf(textPaint.measureText("0"), textPaint.measureText("@e00") / 4f)
+        val layout = SetOfMarkLayout.plan(
+            elements = elements,
+            origWidth = origW,
+            origHeight = origH,
+            bitmapWidth = bmp.width,
+            bitmapHeight = bmp.height,
+            charWidthPx = charWidthPx,
+            lineHeightPx = textPaint.textSize,
+        )
+        // Draw element outlines before pills so borders from wrapping cards never cross over smaller badges.
+        val rect = RectF()
+        for (badge in layout.placed) {
+            rect.set(badge.box.left, badge.box.top, badge.box.right, badge.box.bottom)
+            canvas.drawRoundRect(rect, 4f, 4f, boxPaint)
+        }
+        for (badge in layout.placed) {
+            rect.set(badge.tagRect.left, badge.tagRect.top, badge.tagRect.right, badge.tagRect.bottom)
+            canvas.drawRoundRect(rect, 4f, 4f, pillPaint)
+            canvas.drawText(badge.ref, rect.left + 4f, rect.bottom - 4f, textPaint)
         }
     }
 

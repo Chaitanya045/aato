@@ -174,6 +174,7 @@ class TortureActivity : Activity() {
             "live_ticker_and_deep_tree" -> buildLiveTickerAndDeepTreeScreen()
             "occluded_center_button" -> buildOccludedCenterButtonScreen()
             "shifted_list_ref" -> buildShiftedListRefScreen()
+            "dense_icon_toolbar" -> buildDenseIconToolbarScreen()
             else -> buildBankObscuredScreen()
         }
 
@@ -1674,6 +1675,113 @@ class TortureActivity : Activity() {
                 triggerShift("timer_1500ms")
             }
         }
+        return outer
+    }
+
+    /**
+     * Dense 60-button toolbar + 7x6 calendar grid + compact filter chips all visible on one screen.
+     * Exercises multi-corner Set-of-Mark `@eN` badge placement and the raised 80-badge cap.
+     */
+    private fun buildDenseIconToolbarScreen(): View {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+
+        fun makeDenseButton(id: String, label: String, bgHex: String, textHex: String): Button {
+            return Button(this).apply {
+                text = label
+                contentDescription = id
+                textSize = 10f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, 0)
+                setTextColor(Color.parseColor(textHex))
+                setBackgroundColor(Color.parseColor(bgHex))
+                setOnClickListener {
+                    record("DENSE_BTN_CLICKED", id)
+                    setBackgroundColor(Color.parseColor("#10B981"))
+                    setTextColor(Color.WHITE)
+                }
+            }
+        }
+
+        // Section 1: 10 compact icon toolbar buttons packed side-by-side (tb_01..tb_10)
+        outer.addView(TextView(this).apply {
+            text = "Dense Toolbar (10)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        val toolbarRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in 1..10) {
+            val id = "tb_${i.toString().padStart(2, '0')}"
+            val btn = makeDenseButton(id, "T$i", "#1F2937", "#F9FAFB")
+            toolbarRow.addView(
+                btn,
+                LinearLayout.LayoutParams(dp(28), dp(38)).apply { rightMargin = dp(1) },
+            )
+        }
+        outer.addView(
+            toolbarRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            },
+        )
+
+        // Section 2: Tight 7x6 calendar grid (42 cells: cal_01..cal_42)
+        outer.addView(TextView(this).apply {
+            text = "Compact Calendar Grid (7x6 = 42)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(4))
+        })
+        for (row in 0 until 6) {
+            val rowView = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (col in 0 until 7) {
+                val num = row * 7 + col + 1
+                val id = "cal_${num.toString().padStart(2, '0')}"
+                val bg = if ((row + col) % 2 == 0) "#FFFFFF" else "#E5E7EB"
+                val btn = makeDenseButton(id, num.toString(), bg, "#111827")
+                rowView.addView(
+                    btn,
+                    LinearLayout.LayoutParams(dp(28), dp(38)).apply {
+                        rightMargin = dp(1)
+                        bottomMargin = dp(1)
+                    },
+                )
+            }
+            outer.addView(
+                rowView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        // Section 3: 8 compact filter chips (chip_01..chip_08) -> total 10 + 42 + 8 = 60 controls
+        outer.addView(TextView(this).apply {
+            text = "Compact Filter Chips (8)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, dp(14), 0, dp(4))
+        })
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in 1..8) {
+            val id = "chip_${i.toString().padStart(2, '0')}"
+            val btn = makeDenseButton(id, "C$i", "#DBEAFE", "#1E3A8A")
+            chipRow.addView(
+                btn,
+                LinearLayout.LayoutParams(dp(34), dp(38)).apply { rightMargin = dp(1) },
+            )
+        }
+        outer.addView(
+            chipRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
         return outer
     }
 }
