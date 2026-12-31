@@ -78,7 +78,7 @@ class HarnessProfileTest {
     }
 
     @Test
-    fun memoryStoreAutoLoadsHarness2DirectoryStyleSkillMd() {
+    fun memoryStoreAutoLoadsDirectoryStyleSkillMd() {
         val dir = Files.createTempDirectory("aato-harness-skill")
         try {
             val mem = MemoryStore(dir)

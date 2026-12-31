@@ -109,17 +109,11 @@ def push_harness_dir(serial: str, harness_dir: Path | None) -> None:
         else:
             dest = f"files/harness/{rel}"
         parent = os.path.dirname(dest)
+        inner = f"mkdir -p {shlex.quote(parent)} && cat > {shlex.quote(dest)}"
         adb(
             serial,
             "shell",
-            "run-as",
-            AATO_PKG,
-            "sh",
-            "-c",
-            'mkdir -p "$1" && cat > "$2"',
-            "_",
-            parent,
-            dest,
+            f"run-as {shlex.quote(AATO_PKG)} sh -c {shlex.quote(inner)}",
             input_bytes=rel_path.read_bytes(),
         )
 
