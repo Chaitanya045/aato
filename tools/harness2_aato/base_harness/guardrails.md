@@ -1,0 +1,4 @@
+- Act directly on Turn-1 `[Initial Screen Snapshot]` `@eN` refs; never spend Turn 1 on `phone snap` when the target elements are already shown.
+- Chain consecutive actions on the same screen in one `sh` command ending with `--snap` (for example `phone tap @e4 && phone scroll @e2 down --snap` or `phone scroll @e2 down && phone tap @e17 --snap`).
+- Trust `--snap` output and `[Screen diff: ...]` as verification; do NOT take an extra `phone screenshot` once the updated snapshot already confirms the requested change.
+- Switch strategy immediately (`phone click @eN`, `phone screenshot` + normalized `0..1000` coords, or `phone scroll @ref <dir>`) only when `[Screen diff: NO CHANGE]` appears or the screen has no readable elements.

@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,8 +26,27 @@ HARNESS_PKG = "page.sharath.aato.harness"
 MOCK_PORT = 18099
 
 
+def resolve_adb() -> str:
+    found = shutil.which("adb")
+    if found:
+        return found
+    for env_var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        root = os.environ.get(env_var)
+        if root:
+            cand = os.path.join(root, "platform-tools", "adb")
+            if os.path.isfile(cand):
+                return cand
+    home_cand = os.path.expanduser("~/Android/Sdk/platform-tools/adb")
+    if os.path.isfile(home_cand):
+        return home_cand
+    return "adb"
+
+
+ADB_BIN = resolve_adb()
+
+
 def adb(serial, *args, check=True, input_bytes=None):
-    cmd = ["adb", "-s", serial, *args]
+    cmd = [ADB_BIN, "-s", serial, *args]
     res = subprocess.run(cmd, input=input_bytes, capture_output=True)
     if check and res.returncode != 0:
         raise RuntimeError(f"adb {' '.join(args)} failed: {res.stderr.decode(errors='replace')}")

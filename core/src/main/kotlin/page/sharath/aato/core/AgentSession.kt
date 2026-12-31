@@ -31,6 +31,7 @@ class AgentSession(
     private val maxStepsPerTurn: Int = 0, // 0 = unlimited (runs until done, ask, error, or user Stop)
     private val historyFile: File? = null,
     val sessionId: String = "ses_aato_" + UUID.randomUUID().toString().replace("-", "").take(16),
+    private val harnessDir: java.nio.file.Path? = null,
 ) {
     enum class AskMode {
         TAKEOVER, // User interacts directly with the app on screen (password, OTP, 2FA, CAPTCHA) then taps Continue
@@ -162,7 +163,7 @@ class AgentSession(
             .replace(REPEAT_WS_REGEX, " ")
             .trim()
 
-        private val STATIC_SYSTEM_PROMPT = """
+        internal val DEFAULT_SYSTEM_PROMPT = """
 You are Aato, an autonomous personal AI agent running directly on the user's Android phone.
 You can inspect and control apps on screen, query local data (Notification Ledger, Calendar, Contacts, SMS, Clipboard, Device Info, Active Notifications), and read/edit/search persistent files in `/memory/`.
 
@@ -205,6 +206,10 @@ You can inspect and control apps on screen, query local data (Notification Ledge
 - `history tools [--chat <id>] [--tool <name>] [--since 24h] [--limit 50]` | `history recent [--since 24h]` — inspect tool call traces & daily activity across all threads
 - `json sum [field]` | `json count` and Unix pipes (`grep`, `awk`, `sed`, `sort`, `cut`, `head`, `tail`, `wc`, `ls`, `mkdir`, `rm`) in `/memory/`.
 """.trimIndent()
+        private val PHONE_CMD_REGEX = Regex("(^|[;&|(\\s])phone(\\s|$)")
+
+        internal fun commandMayAffectUi(command: String): Boolean =
+            PHONE_CMD_REGEX.containsMatchIn(command)
     }
 
     private val messages = JSONArray()
@@ -213,6 +218,10 @@ You can inspect and control apps on screen, query local data (Notification Ledge
     private val inLlmCall = AtomicBoolean(false)
     private val steerInterrupt = AtomicBoolean(false)
     private var initialized = false
+
+    @Volatile
+    var activeHarnessFingerprint: String = ""
+        private set
 
     @Volatile
     var lastNonSelfPackage: String = ""
@@ -349,11 +358,24 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         steerInterrupt.set(false)
         steeringQueue.clear()
 
-        // Keep messages[0] completely static across turns so provider prompt caching stays warm.
+        // Load active HarnessProfile from read-only harnessDir (outside agent-writable /memory/).
+        // Byte-identical to DEFAULT_SYSTEM_PROMPT when harnessDir is null or empty.
+        // Keep messages[0] static across turns so provider prompt caching stays warm,
+        // refreshing it only if the active harness profile actually changed.
+        val harnessProfile = HarnessProfile.load(harnessDir, DEFAULT_SYSTEM_PROMPT)
+        val composedSystemPrompt = harnessProfile.composeSystemPrompt()
+        activeHarnessFingerprint = harnessProfile.fingerprint()
         val isFirstTurn = !initialized
         if (!initialized) {
-            messages.put(JSONObject().put("role", "system").put("content", STATIC_SYSTEM_PROMPT))
+            messages.put(JSONObject().put("role", "system").put("content", composedSystemPrompt))
             initialized = true
+        } else if (messages.length() > 0) {
+            val sysMsg = messages.optJSONObject(0)
+            if (sysMsg != null && sysMsg.optString("role") == "system" &&
+                sysMsg.optString("content", "") != composedSystemPrompt
+            ) {
+                sysMsg.put("content", composedSystemPrompt)
+            }
         }
 
         var currentState = runCatching { driver.getState() }.getOrNull()
@@ -404,6 +426,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         val nowSummary = runCatching { "[Now: ${ZonedDateTime.now().format(NOW_FORMATTER)}]" }.getOrDefault("")
 
         val injectedSkills = mutableSetOf<String>()
+        val checkedSkillPackages = mutableSetOf<String>()
         val dynamicContext = buildString {
             append(stateSummary)
             if (nowSummary.isNotEmpty()) {
@@ -423,8 +446,13 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                 if (memCtx.isNotEmpty()) {
                     append("\n\n[Memory & Skills Index]\n").append(memCtx)
                 }
+                if (harnessProfile.longTermMemory.isNotBlank()) {
+                    append("\n\n[Long-Term Domain Memory]\n").append(harnessProfile.longTermMemory)
+                }
             }
             if (resolvedState != null) {
+                val pkgKey = "${resolvedState.packageName}|${resolvedState.appLabel}"
+                checkedSkillPackages.add(pkgKey)
                 val matchedSkill = runCatching {
                     memory.findMatchingSkill(resolvedState.packageName, resolvedState.appLabel)
                 }.getOrNull()
@@ -500,7 +528,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                 if (cancelled.get()) {
                     saveHistory()
                     listener.onStopped()
-                    return TurnResult(TurnResult.Outcome.STOPPED, steps = steps, totalTokens = totalTokens, estCostUsd = estCost)
+                    return TurnResult(TurnResult.Outcome.STOPPED, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
                 }
                 if (steerInterrupt.getAndSet(false) && steeringQueue.isNotEmpty()) {
                     // User spoke a live correction mid-generation — immediately pivot on next loop iteration!
@@ -510,7 +538,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                 val errMsg = t.message ?: t.javaClass.simpleName
                 saveHistory()
                 listener.onError(errMsg)
-                return TurnResult(TurnResult.Outcome.ERROR, error = errMsg, steps = steps, totalTokens = totalTokens, estCostUsd = estCost)
+                return TurnResult(TurnResult.Outcome.ERROR, error = errMsg, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
             } finally {
                 inLlmCall.set(false)
             }
@@ -567,7 +595,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                     flushPendingScreenshots()
                     saveHistory()
                     listener.onStopped()
-                    return TurnResult(TurnResult.Outcome.STOPPED, steps = steps, totalTokens = totalTokens, estCostUsd = estCost)
+                    return TurnResult(TurnResult.Outcome.STOPPED, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
                 }
                 if (tcIdx > 0 && steeringQueue.isNotEmpty()) {
                     // Mid-batch voice interruption: acknowledge remaining tool calls cleanly and pivot immediately
@@ -726,6 +754,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                                 content
                             }
                             memory.writeText(path, next)
+                            if (path.contains("skills/")) checkedSkillPackages.clear()
                             "Wrote ${content.length} chars to $path"
                         }
                         val exitCode = if (result.isSuccess) 0 else 1
@@ -748,7 +777,9 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                         listener.onStatus(status, step, maxStepsPerTurn)
                         val t0 = System.currentTimeMillis()
                         val result = runCatching {
-                            memory.editText(path, oldText, newText, replaceAll)
+                            memory.editText(path, oldText, newText, replaceAll).also {
+                                if (!it.startsWith("ERROR:") && path.contains("skills/")) checkedSkillPackages.clear()
+                            }
                         }
                         val outText = result.getOrElse { "ERROR: edit failed: ${it.message}" }
                         val exitCode = if (result.isSuccess && !outText.startsWith("ERROR:")) 0 else 1
@@ -795,9 +826,13 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                         }
                         val stepMs = System.currentTimeMillis() - tStep
 
-                        // Track last active non-Aato app for seamless return-to-app after ask()
-                        // and auto-inject any matching skill when entering a new app mid-run.
-                        val fgAfterState = runCatching { driver.getState() }.getOrNull()
+                        // Only query foreground accessibility state when the command touches `phone` or no app is tracked yet.
+                        if (command.contains("skills/")) checkedSkillPackages.clear()
+                        val fgAfterState = if (commandMayAffectUi(command) || lastNonSelfPackage.isBlank()) {
+                            runCatching { driver.getState() }.getOrNull()
+                        } else {
+                            null
+                        }
                         val fgAfter = fgAfterState?.packageName.orEmpty()
                         if (fgAfter.isNotBlank() && fgAfter != ownPackageName) {
                             lastNonSelfPackage = fgAfter
@@ -817,9 +852,14 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                         listener.onCliLog(log)
 
                         // Stagnant-screen, navigation loop, and 1-line screen-diff tracking (using unclipped output)
-                        var harnessHint = ""
-                        if (execRes.exitCode == 0) {
-                            harnessHint = screenDiffTracker.observeShOutput(command, combined)
+                        var harnessHint = when {
+                            execRes.exitCode == 0 -> screenDiffTracker.observeShOutput(command, combined)
+                            execRes.exitCode == 2 && combined.contains("[MID_CHAIN_ABORT]") ->
+                                screenDiffTracker.observeMidChainAbort(combined)
+                            else -> {
+                                screenDiffTracker.clearPendingMutation()
+                                ""
+                            }
                         }
 
                         val sig = "$command|exit=${execRes.exitCode}|${normalizeForRepeatSignature(clipped).take(160)}"
@@ -840,12 +880,15 @@ You can inspect and control apps on screen, query local data (Notification Ledge
                         }
 
                         if (fgAfterState != null) {
-                            val matchedSkill = runCatching {
-                                memory.findMatchingSkill(fgAfterState.packageName, fgAfterState.appLabel)
-                            }.getOrNull()
-                            if (matchedSkill != null && matchedSkill.first !in injectedSkills) {
-                                injectedSkills.add(matchedSkill.first)
-                                harnessHint += "\n\n[Auto-loaded skill: ${matchedSkill.first}]\n${matchedSkill.second}"
+                            val pkgKey = "${fgAfterState.packageName}|${fgAfterState.appLabel}"
+                            if (checkedSkillPackages.add(pkgKey)) {
+                                val matchedSkill = runCatching {
+                                    memory.findMatchingSkill(fgAfterState.packageName, fgAfterState.appLabel)
+                                }.getOrNull()
+                                if (matchedSkill != null && matchedSkill.first !in injectedSkills) {
+                                    injectedSkills.add(matchedSkill.first)
+                                    harnessHint += "\n\n[Auto-loaded skill: ${matchedSkill.first}]\n${matchedSkill.second}"
+                                }
                             }
                         }
 
@@ -894,7 +937,7 @@ You can inspect and control apps on screen, query local data (Notification Ledge
         val fallback = DonePayload("Paused", "Reached step limit ($maxStepsPerTurn). Reply to continue.")
         saveHistory()
         listener.onDone(fallback)
-        return TurnResult(TurnResult.Outcome.MAX_STEPS, done = fallback, steps = steps, totalTokens = totalTokens, estCostUsd = estCost)
+        return TurnResult(TurnResult.Outcome.MAX_STEPS, done = fallback, steps = steps, totalTokens = totalTokens, estCostUsd = estCost, durationMs = System.currentTimeMillis() - turnStart)
     }
 
     private fun callLlmWithContextRetry(

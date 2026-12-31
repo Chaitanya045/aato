@@ -214,7 +214,7 @@ class McpServer(
 
         cancelActiveCalls()
         runCatching { sockToClose?.close() }
-        for (client in activeSockets.toList()) {
+        for (client in activeSockets) {
             runCatching { client.close() }
         }
         activeSockets.clear()

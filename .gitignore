@@ -4,6 +4,11 @@
 .agents/
 .cloudflare/
 .tmp/
+.venv-harness2/
+runs/
+__pycache__/
+*.pyc
+.pytest_cache/
 design/
 dist/
 local.properties

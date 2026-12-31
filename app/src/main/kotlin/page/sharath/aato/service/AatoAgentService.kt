@@ -310,6 +310,7 @@ class AatoAgentService : Service() {
             configProvider = { app.prefs.toRequestConfig("ses_$id") },
             historyFile = app.chats.historyFile(id),
             sessionId = "ses_$id",
+            harnessDir = java.io.File(filesDir, page.sharath.aato.core.HarnessProfile.HARNESS_DIR_NAME).toPath(),
         )
     }
 

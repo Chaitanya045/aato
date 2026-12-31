@@ -20,7 +20,20 @@ class ScreenDiffTracker {
         val hash: Int,
         val appHeader: String,
         val elements: List<ParsedElement>,
+        val truncated: Boolean = false,
     )
+
+    private fun snapshotsEquivalent(prev: ParsedSnapshot, curr: ParsedSnapshot): Boolean {
+        if (prev.hash == curr.hash) return true
+        if (!prev.truncated && !curr.truncated) return false
+        if (prev.appHeader != curr.appHeader) return false
+        val common = minOf(prev.elements.size, curr.elements.size)
+        if (common == 0) return prev.elements.isEmpty() && curr.elements.isEmpty()
+        for (i in 0 until common) {
+            if (prev.elements[i].normalizedLine != curr.elements[i].normalizedLine) return false
+        }
+        return true
+    }
 
     private data class Edge(val fromHash: Int, val toHash: Int)
 
@@ -39,6 +52,29 @@ class ScreenDiffTracker {
         val parsed = parseSnapshotOrNull(snapshotText) ?: return
         lastSnapshot = parsed
         stagnantStreak = 0
+    }
+
+    /**
+     * Clears any pending UI mutation after a failed non-zero command that did not emit a new snapshot.
+     */
+    fun clearPendingMutation() {
+        pendingMutationCmd = null
+    }
+
+    /**
+     * Syncs tracker baseline to the fresh popup snapshot emitted on `[MID_CHAIN_ABORT]` (`exitCode == 2`)
+     * without falsely reporting a no-op or oscillation.
+     */
+    fun observeMidChainAbort(output: String): String {
+        pendingMutationCmd = null
+        if (output.contains(BLOCKED_BY_POLICY_MARKER)) return ""
+        val curr = parseSnapshotOrNull(output) ?: return ""
+        val prev = lastSnapshot
+        lastSnapshot = curr
+        stagnantStreak = 0
+        if (prev == null || prev.hash == curr.hash) return ""
+        val diffLine = buildChangeSummary(prev, curr)
+        return if (diffLine.isNotEmpty()) "\n\n$diffLine" else ""
     }
 
     /**
@@ -96,7 +132,7 @@ class ScreenDiffTracker {
             return ""
         }
 
-        if (curr.hash == prev.hash) {
+        if (snapshotsEquivalent(prev, curr)) {
             stagnantStreak++
             if (triggerMutation != null) {
                 val cmdShort = triggerMutation.take(64)
@@ -223,19 +259,33 @@ class ScreenDiffTracker {
         val normalized = screenSlice
             .replace(ELAPSED_MS_REGEX, "")
             .replace(CLOCK_TIME_REGEX, "")
+            .lineSequence()
+            .map { it.trimEnd() }
+            .joinToString("\n")
             .trim()
         if (normalized.isEmpty()) return null
 
         var appHeader = ""
+        var truncated = false
         val elements = ArrayList<ParsedElement>()
+        val canonicalLines = StringBuilder()
         for (rawLine in normalized.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
-            if (appHeader.isEmpty() && line.startsWith("App:")) {
-                appHeader = line.removePrefix("App:").substringBefore("·").substringBefore("[").trim().take(48)
+            if (TRUNCATION_LINE_REGEX.matches(line)) {
+                truncated = true
                 continue
             }
-            if (!REF_PREFIX_REGEX.containsMatchIn(line)) continue
+            if (appHeader.isEmpty() && line.startsWith("App:")) {
+                appHeader = line.removePrefix("App:").substringBefore("·").substringBefore("[").trim().take(48)
+                canonicalLines.append(line).append('\n')
+                continue
+            }
+            if (!REF_PREFIX_REGEX.containsMatchIn(line)) {
+                canonicalLines.append(line).append('\n')
+                continue
+            }
+            canonicalLines.append(line).append('\n')
             val withoutRef = REF_PREFIX_REGEX.replaceFirst(line, "")
             val viewId = TRAILING_VIEW_ID_REGEX.find(withoutRef)?.groupValues?.getOrNull(1).orEmpty()
             val label = extractLabel(withoutRef)
@@ -248,9 +298,10 @@ class ScreenDiffTracker {
             elements.add(ParsedElement(key = key, normalizedLine = withoutRef, label = label))
         }
         return ParsedSnapshot(
-            hash = normalized.hashCode(),
+            hash = canonicalLines.toString().hashCode(),
             appHeader = appHeader,
             elements = elements,
+            truncated = truncated,
         )
     }
 
@@ -282,7 +333,8 @@ class ScreenDiffTracker {
         private const val MAX_DIFF_LINE_CHARS = 160
         private const val BLOCKED_BY_POLICY_MARKER = "[BLOCKED_BY_POLICY]"
 
-        private val ELAPSED_MS_REGEX = Regex("\\(\\d+(?:\\.\\d+)?ms\\)")
+        private val ELAPSED_MS_REGEX = Regex("\\s*\\(\\d+(?:\\.\\d+)?ms\\)")
+        private val TRUNCATION_LINE_REGEX = Regex("^\\(\\.\\.\\. \\+\\d+ more elements;.*\\)$")
         private val CLOCK_TIME_REGEX = Regex("\\b\\d{1,2}:\\d{2}(?::\\d{2})?\\b")
         private val REF_PREFIX_REGEX = Regex("^@e\\d+\\s+")
         private val COORDS_REGEX = Regex("@?\\(\\d+,\\d+\\)")
@@ -417,7 +469,7 @@ class ScreenDiffTracker {
             val tokens = tokenizeUnquotedWords(segment)
             if (tokens.size < 2 || tokens[0].first != "phone" || tokens[0].second) return false
             val sub = tokens[1].first.lowercase(Locale.ROOT)
-            if (sub == "snap") return true
+            if (sub == "snap" || sub == "screenshot") return true
             if (sub !in SNAP_FLAG_SUBCOMMANDS) return false
             return tokens.drop(2).any { (word, quoted) -> !quoted && word == "--snap" }
         }

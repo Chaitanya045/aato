@@ -73,18 +73,18 @@ class McpTunnelClient(
         val coord = coordinatorThread
         coordinatorThread = null
 
-        for (s in activeSockets.toList()) {
+        for (s in activeSockets) {
             runCatching { s.close() }
         }
         activeSockets.clear()
 
-        for (w in workerThreads.toList()) {
+        for (w in workerThreads) {
             w.interrupt()
         }
         coord?.interrupt()
 
         runCatching { coord?.join(1_500) }
-        for (w in workerThreads.toList()) {
+        for (w in workerThreads) {
             runCatching { w.join(500) }
         }
         workerThreads.clear()

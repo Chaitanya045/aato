@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-export JAVA_HOME="${JAVA_HOME:-/opt/android-studio/jbr}"
+if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/java" ]; then
+  for _cand in \
+    "$HOME/.local/share/mise/installs/java/temurin-21" \
+    "/opt/android-studio/jbr" \
+    "/usr/lib/jvm/java-21-openjdk"; do
+    if [ -x "$_cand/bin/java" ]; then
+      export JAVA_HOME="$_cand"
+      break
+    fi
+  done
+fi
 export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/Sdk}"
 cd "$ROOT"
 
